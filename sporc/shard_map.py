@@ -76,26 +76,35 @@ class ShardMap:
                 break
         if table is None:
             # Older revisions wrote the map as a single mixed row group.
+            # Read it once and keep it, so loading a second tree does not
+            # read every row again.
             import pyarrow.compute as pc
-            full = pf.read(columns=["podcast_id", "tree", "part",
-                                    "row_group", "num_rows"])
+            full = self.__dict__.get("_mixed")
+            if full is None:
+                full = pf.read(columns=["podcast_id", "tree", "part",
+                                        "row_group", "num_rows"])
+                self._mixed = full
             table = full.filter(pc.equal(full.column("tree"), tree))
 
-        # Part names repeat across every podcast in the same file; interning
-        # them keeps this to one string per file rather than one per podcast.
-        # Plain tuples rather than Location: this builds ~200,000 of them on a
-        # cold lookup, and constructing the NamedTuple instead costs half a
-        # second of startup to save a conversion that only the caller sees.
-        parts: Dict[str, str] = {}
-        setdefault = parts.setdefault
-        out = {pid: (setdefault(part, part), rg, n)
-               for pid, part, rg, n in zip(table.column("podcast_id").to_pylist(),
-                                           table.column("part").to_pylist(),
-                                           table.column("row_group").to_pylist(),
-                                           table.column("num_rows").to_pylist())}
+        # Part names repeat across every podcast in the same file, so the
+        # column is dictionary-encoded and each entry points at one string per
+        # file. Plain tuples rather than Location: this builds ~200,000 of them
+        # on a cold lookup, and the NamedTuple constructor costs half a second
+        # of startup to save a conversion only the caller sees. Columns go
+        # through numpy, which is several times faster than to_pylist().
+        import pyarrow.compute as pc
+
+        enc = pc.dictionary_encode(table.column("part")).combine_chunks()
+        names = enc.dictionary.to_pylist()
+        parts = [names[i] for i in enc.indices.to_numpy().tolist()]
+        out = dict(zip(
+            table.column("podcast_id").to_numpy(zero_copy_only=False).tolist(),
+            zip(parts,
+                table.column("row_group").to_numpy().tolist(),
+                table.column("num_rows").to_numpy().tolist())))
 
         logger.debug("Loaded %d %s entries across %d parts",
-                     len(out), tree, len(parts))
+                     len(out), tree, len(names))
         self._trees[tree] = out
         return out
 

@@ -528,6 +528,8 @@ def mock_parquet_backend(sample_speaker_index_df, sample_episode_metrics_df):
     backend._podcast_table = None
     backend._restrict_mask = None
     backend._num_episodes_total = 0
+    backend._cache_key = None
+    backend._lookups_path = None
     # Catalog lookups. Empty rather than absent: methods that consult them
     # should return nothing, not raise AttributeError, and a fixture that
     # raises hides which of the two a caller actually does.

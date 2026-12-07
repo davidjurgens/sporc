@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1
+
+Faster startup. The podcast title, category and hostname maps now sit in a
+second cache file that is read the first time a name or category search needs
+it, so startup loads only the podcast id index. A warm start on SPoRC 1.1 went
+from about 2.5 seconds to 0.3, and on a 1M-podcast catalog from about 5 to 2.
+The shard map loads about 40% faster: its columns go through numpy rather than
+`to_pylist()`, and a map written as one mixed row group, as SPoRC 1.1's is, is
+read once rather than once per tree.
+
 ## 1.3.0
 
 The catalogs are now memory-mapped Arrow rather than pandas, so the client

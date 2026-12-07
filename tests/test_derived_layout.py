@@ -600,6 +600,24 @@ class TestCatalogCache:
         assert len(ds.episodes_frame(["episode_id"])) == 2
 
 
+    def test_lookup_maps_load_on_first_use(self, tmp_path):
+        from sporc.parquet_backend import ParquetBackend
+        root = build_layout(str(tmp_path / "lazy"))
+        ParquetBackend(root)                      # cold: writes both caches
+        meta = os.path.join(root, "metadata")
+        side = os.path.join(meta, "_index_cache.lookups.pkl")
+        assert os.path.exists(side)
+        warm = ParquetBackend(root)
+        assert "_lookups" not in warm.__dict__
+        assert warm._hostname_to_pids["h1.example.com"] == {P2}
+        assert warm.get_podcast_by_name("sleep show")["podcast_id"] == P3
+        # A missing side file is rebuilt rather than breaking name lookups.
+        os.remove(side)
+        again = ParquetBackend(root)
+        assert again.get_podcast_by_name("Food Show")["podcast_id"] == P1
+        assert os.path.exists(side)
+
+
 class TestKeyIndex:
     def test_lookup(self):
         idx = KeyIndex.build(pa.array(["b", "a", None, "c", "a"]))

@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 # Version tag embedded in the cache so that code changes automatically
 # invalidate stale caches.
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 
 # The catalogs the pickled index cache is derived from. Only these are hashed
 # to validate it: hashing every file in metadata/ made a cache check cost as
@@ -293,6 +293,8 @@ class ParquetBackend(PersonMixin):
 
         cache_idx = os.path.join(self._cache_dir or self._meta_dir,
                                  "_index_cache.pkl")
+        self._lookups_path = cache_idx[:-len(".pkl")] + ".lookups.pkl"
+        self._cache_key: Optional[str] = None
         if self._load_cache(cache_idx):
             elapsed = time.time() - start
             logger.info(
@@ -507,9 +509,9 @@ class ParquetBackend(PersonMixin):
                 return False
             logger.info("Loading indexes from cache %s", cache_path)
             self._pid_to_idx = cache["pid_to_idx"]
-            self._title_lower_to_pid = cache["title_lower_to_pid"]
-            self._category_to_pids = cache["category_to_pids"]
-            self._hostname_to_pids = cache["hostname_to_pids"]
+            # The title, category and hostname maps live in a second file
+            # and load on first use; see _lookup.
+            self._cache_key = cache["fingerprint"]
             self._manifest = cache["manifest"]
             self._num_podcasts = cache["num_podcasts"]
             self._num_episodes = cache["num_episodes"]
@@ -522,14 +524,13 @@ class ParquetBackend(PersonMixin):
 
     def _save_cache(self, cache_path: str) -> None:
         """Persist the podcast-level indexes to pickle."""
+        fingerprint = self._fingerprint(self._meta_dir)
+        self._cache_key = fingerprint
         cache = {
             "version": _CACHE_VERSION,
-            "fingerprint": self._fingerprint(self._meta_dir),
+            "fingerprint": fingerprint,
             "stat_signature": self._stat_signature(self._meta_dir),
             "pid_to_idx": self._pid_to_idx,
-            "title_lower_to_pid": self._title_lower_to_pid,
-            "category_to_pids": self._category_to_pids,
-            "hostname_to_pids": self._hostname_to_pids,
             "manifest": self._manifest,
             "num_podcasts": self._num_podcasts,
             "num_episodes": self._num_episodes,
@@ -541,6 +542,70 @@ class ParquetBackend(PersonMixin):
             self._cache_validated = True
         except Exception as e:
             logger.warning("Failed to save index cache: %s", e)
+        self._save_lookups()
+
+    # ------------------------------------------------------------------
+    # Lookup maps, loaded on first use
+    #
+    # Title, category and hostname maps serve name and category searches
+    # only, and at a million podcasts unpickling them is about half of
+    # startup. They are kept in a second file, stamped with the main cache's
+    # fingerprint, and read the first time one of them is used.
+    # ------------------------------------------------------------------
+    _LOOKUP_KEYS = ("title_lower_to_pid", "category_to_pids",
+                    "hostname_to_pids")
+
+    def _lookup(self, key: str):
+        lookups = self.__dict__.get("_lookups")
+        if lookups is None or key not in lookups:
+            self._load_lookups()
+            lookups = self.__dict__["_lookups"]
+        return lookups[key]
+
+    def _set_lookup(self, key: str, value) -> None:
+        self.__dict__.setdefault("_lookups", {})[key] = value
+
+    _title_lower_to_pid = property(
+        lambda self: self._lookup("title_lower_to_pid"),
+        lambda self, v: self._set_lookup("title_lower_to_pid", v))
+    _category_to_pids = property(
+        lambda self: self._lookup("category_to_pids"),
+        lambda self, v: self._set_lookup("category_to_pids", v))
+    _hostname_to_pids = property(
+        lambda self: self._lookup("hostname_to_pids"),
+        lambda self, v: self._set_lookup("hostname_to_pids", v))
+
+    def _load_lookups(self) -> None:
+        path = getattr(self, "_lookups_path", None)
+        key = getattr(self, "_cache_key", None)
+        if path and key and os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    saved = pickle.load(f)
+                if saved.get("fingerprint") == key and all(
+                        k in saved for k in self._LOOKUP_KEYS):
+                    lookups = self.__dict__.setdefault("_lookups", {})
+                    for k in self._LOOKUP_KEYS:
+                        lookups.setdefault(k, saved[k])
+                    return
+            except Exception as e:
+                logger.debug("Could not read %s: %s", path, e)
+        self._build_lookup_indexes()
+        self._save_lookups()
+
+    def _save_lookups(self) -> None:
+        path = getattr(self, "_lookups_path", None)
+        key = getattr(self, "_cache_key", None)
+        lookups = self.__dict__.get("_lookups") or {}
+        if not path or not key or not all(k in lookups
+                                         for k in self._LOOKUP_KEYS):
+            return
+        try:
+            with open(path, "wb") as f:
+                pickle.dump(dict(lookups, fingerprint=key), f,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+        except OSError as e:
+            logger.debug("Could not save %s: %s", path, e)
 
     # ------------------------------------------------------------------
     # Index building (first load)
@@ -560,38 +625,15 @@ class ParquetBackend(PersonMixin):
         pc_table = self.podcast_table
         self._num_podcasts = pc_table.num_rows
         pc_pids = as_pylist(pc_table.column("podcast_id"))
-        pc_titles = as_pylist(pc_table.column("pod_title"))
-        self._pid_to_idx: Dict[str, int] = {
-            pid: i for i, pid in enumerate(pc_pids)
-        }
-        self._title_lower_to_pid: Dict[str, str] = {
-            (title or "").lower(): pid for pid, title in zip(pc_pids, pc_titles)
-        }
+        self._pid_to_idx: Dict[str, int] = dict(zip(pc_pids,
+                                                    range(len(pc_pids))))
 
         # --- Episode count, from the footer: no rows are read ---
         ec_path = os.path.join(meta_dir, "episode_catalog.parquet")
         self._num_episodes = pq.ParquetFile(ec_path).metadata.num_rows
         self._num_episodes_total = self._num_episodes
 
-        # --- Category index ---
-        ci_path = os.path.join(meta_dir, "category_index.parquet")
-        logger.info("Loading category index from %s", ci_path)
-        ci_table = pq.read_table(ci_path)
-        ci_cats = as_pylist(ci_table.column("category"))
-        ci_pids = as_pylist(ci_table.column("podcast_id"))
-        self._category_to_pids: Dict[str, set] = {}
-        for cat, pid in zip(ci_cats, ci_pids):
-            self._category_to_pids.setdefault(cat, set()).add(pid)
-
-        # --- Hostname index ---
-        hi_path = os.path.join(meta_dir, "hostname_index.parquet")
-        logger.info("Loading hostname index from %s", hi_path)
-        hi_table = pq.read_table(hi_path)
-        hi_hosts = as_pylist(hi_table.column("hostname"))
-        hi_pids = as_pylist(hi_table.column("podcast_id"))
-        self._hostname_to_pids: Dict[str, set] = {}
-        for host, pid in zip(hi_hosts, hi_pids):
-            self._hostname_to_pids.setdefault(host, set()).add(pid)
+        self._build_lookup_indexes()
 
         # --- Load manifest ---
         manifest_path = os.path.join(self.data_dir, "manifest.json")
@@ -600,6 +642,38 @@ class ParquetBackend(PersonMixin):
                 self._manifest = json.load(f)
         else:
             self._manifest = {}
+
+    def _build_lookup_indexes(self) -> None:
+        """Title, category and hostname maps, from the catalogs."""
+        meta_dir = self._meta_dir
+        pc_table = self.podcast_table
+        pc_pids = as_pylist(pc_table.column("podcast_id"))
+        pc_titles = as_pylist(pc_table.column("pod_title"))
+        self._title_lower_to_pid = {
+            (title or "").lower(): pid for pid, title in zip(pc_pids, pc_titles)
+        }
+
+        # --- Category index ---
+        ci_path = os.path.join(meta_dir, "category_index.parquet")
+        logger.info("Loading category index from %s", ci_path)
+        ci_table = pq.read_table(ci_path)
+        ci_cats = as_pylist(ci_table.column("category"))
+        ci_pids = as_pylist(ci_table.column("podcast_id"))
+        by_category: Dict[str, set] = {}
+        for cat, pid in zip(ci_cats, ci_pids):
+            by_category.setdefault(cat, set()).add(pid)
+        self._category_to_pids = by_category
+
+        # --- Hostname index ---
+        hi_path = os.path.join(meta_dir, "hostname_index.parquet")
+        logger.info("Loading hostname index from %s", hi_path)
+        hi_table = pq.read_table(hi_path)
+        hi_hosts = as_pylist(hi_table.column("hostname"))
+        hi_pids = as_pylist(hi_table.column("podcast_id"))
+        by_host: Dict[str, set] = {}
+        for host, pid in zip(hi_hosts, hi_pids):
+            by_host.setdefault(host, set()).add(pid)
+        self._hostname_to_pids = by_host
 
     # ------------------------------------------------------------------
     # Podcast lookups
