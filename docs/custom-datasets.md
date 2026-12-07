@@ -98,7 +98,10 @@ inferred name, as for SPoRC.
 | `appearances` | `episode_id`, `podcast_id`, `person_id`, `role` | `sec` |
 | `speaker_embeddings` | `episode_id`, `label`, `embedding` (fixed-size list of float) | `podcast_id`, `person_id` |
 
-`speakers` is one row per diarized voice per episode. `appearances` is one row
+`speakers` is one row per diarized voice per episode. It need not cover every
+label: a build may leave out voices it has no reliable evidence for, such as a
+label heard only inside overlapping speech, and should leave `person_id` and
+`role` null wherever the attribution is not trusted. `appearances` is one row
 per person per episode; leave it out and sporc derives it from `speakers`,
 giving each person the role of their longest-speaking label. Role lives on the
 appearance, not the person, because the same person hosts one show and guests
@@ -117,7 +120,8 @@ within one release. `scope` is one of the following; the
 ## manifest.json
 
 At least `{"version": "...", "record_counts": {"podcasts": N, "episodes": M}}`.
-List the metadata files under `files`; the validator warns about any it does
+List the metadata files under `files`, either as a list of paths or as a dict
+keyed by path (with row counts, say); the validator warns about any it does
 not find there.
 
 ## Running the validator
