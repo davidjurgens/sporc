@@ -29,7 +29,12 @@ from .frames import (
     parse_episode_dates,
     window_frame_from_turns,
 )
+from .persons import Person
+from . import filters
 from .constants import (
+    HOST_ROLES,
+    GUEST_ROLES,
+    NON_CONTENT_BLOCK_KINDS,
     NO_INFERRED_SPEAKER,
     NO_INFERRED_ROLE,
     SPEAKER_UNKNOWN,
@@ -61,7 +66,7 @@ from .constants import (
     get_popular_subcategories,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __author__ = "David Jurgens"
 __email__ = "jurgens@umich.edu"
 
@@ -93,6 +98,14 @@ __all__ = [
     "add_speaker_columns",
     "parse_episode_dates",
     "window_frame_from_turns",
+    # People, for datasets with a person layer, and the where= language.
+    "Person",
+    "filters",
+    # Roles and turn kinds that Turn.is_host, Turn.is_guest and
+    # Episode.content_turns() go by.
+    "HOST_ROLES",
+    "GUEST_ROLES",
+    "NON_CONTENT_BLOCK_KINDS",
     # Speaker sentinels. The inferred_speaker_* columns use these rather than
     # null, so filtering them out is a correctness step, not a nicety.
     "NO_INFERRED_SPEAKER",

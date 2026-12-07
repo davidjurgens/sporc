@@ -518,9 +518,22 @@ def mock_parquet_backend(sample_speaker_index_df, sample_episode_metrics_df):
     backend._tree_cache = OrderedDict()
     backend._parquet_file_cache = OrderedDict()
     backend.load_audio_features = False
+    backend._turn_group_cache = OrderedDict()
+    backend._episode_row_index = {}
+    backend._layers = {}
+    backend._tree_schemas = {}
+    backend._person_tables = {}
+    backend._person_indexes = {}
+    backend._cache_dir = None
+    backend._podcast_table = None
+    backend._restrict_mask = None
+    backend._num_episodes_total = 0
     # Catalog lookups. Empty rather than absent: methods that consult them
     # should return nothing, not raise AttributeError, and a fixture that
     # raises hides which of the two a caller actually does.
-    backend._eid_to_idx = {}
+    from sporc.catalog_store import EpisodeCatalog
+    backend._episode_catalog = EpisodeCatalog(
+        pa.table({"episode_id": pa.array([], pa.string()),
+                  "podcast_id": pa.array([], pa.string())}), [])
     backend._pid_to_idx = {}
     return backend

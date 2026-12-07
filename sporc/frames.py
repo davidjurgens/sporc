@@ -301,13 +301,15 @@ def add_speaker_columns(df: "pd.DataFrame", *, copy: bool = True
 def parse_episode_dates(df: "pd.DataFrame", column: str = "episode_date",
                         *, copy: bool = True) -> "pd.DataFrame":
     """
-    Turn a millisecond-epoch date column into real timestamps.
+    Turn a date column into real timestamps.
 
     ``episode_catalog.episode_date`` is a **string** holding a millisecond Unix
     epoch, and so is ``episodes.episode_date_localized`` -- they are the same
     value despite the names. Passing either to ``pd.to_datetime`` directly
     yields dates in 1970 and raises nothing, which is the kind of wrong that
-    survives review.
+    survives review. Derived datasets often store ISO-8601 strings instead;
+    those, integer epochs in seconds or milliseconds, and timestamps are all
+    understood, by the same parser the ``start_date``/``end_date`` filters use.
 
     Replaces *column* with a UTC-aware ``datetime64`` and adds a ``day`` column.
     UTC rather than local time on purpose: rendering in whatever timezone the
@@ -318,8 +320,22 @@ def parse_episode_dates(df: "pd.DataFrame", column: str = "episode_date",
     out = df.copy() if copy else df
     if column not in out.columns:
         return out
-    ms = pd.to_numeric(out[column], errors="coerce").astype("Int64")
-    out[column] = pd.to_datetime(ms, unit="ms", utc=True)
+    import numpy as np
+    import pyarrow as pa
+
+    from .catalog_store import parse_dates_ms
+
+    values = out[column]
+    if pd.api.types.is_datetime64_any_dtype(values):
+        parsed = pd.to_datetime(values, utc=True)
+    else:
+        ms = parse_dates_ms(pa.array(values.astype(object).where(
+            values.notna(), None).tolist()))
+        valid = ~np.isnan(ms)
+        ints = pd.array(np.where(valid, ms, 0).astype("int64"), dtype="Int64")
+        ints[~valid] = pd.NA
+        parsed = pd.to_datetime(ints, unit="ms", utc=True)
+    out[column] = pd.Series(parsed, index=out.index)
     out["day"] = out[column].dt.date
     return out
 
@@ -391,11 +407,92 @@ def _join_turn_side(turns: "pd.DataFrame", side: "pd.DataFrame", what: str
     return out
 
 
+def _validate(backend: "ParquetBackend", table: str,
+              columns: Optional[List[str]]) -> Optional[List[str]]:
+    """Check *columns* against the registry plus what the dataset really has."""
+    return schema.validate_columns(table, columns,
+                                   extra=backend.available_columns(table))
+
+
+def _resolve_episode_scope(backend: "ParquetBackend",
+                           podcast_ids: Optional[Iterable[str]],
+                           episode_ids: Optional[Iterable[str]],
+                           episode_filter: Optional[dict]):
+    """
+    Turn the ways of naming episodes into ``(podcast_ids, episode_ids)``.
+
+    ``episode_filter`` is a dict of :meth:`search_episodes` criteria, resolved
+    against the catalog. When episodes are named and podcasts are not, the
+    podcasts are derived from them, so the read touches only their row groups
+    instead of every part in the view.
+    """
+    eids = None if episode_ids is None else list(dict.fromkeys(episode_ids))
+    if episode_filter:
+        matched = backend.episode_view(columns=["episode_id"], **episode_filter)
+        found = matched.column("episode_id").to_pylist()
+        if eids is None:
+            eids = found
+        else:
+            keep = set(found)
+            eids = [e for e in eids if e in keep]
+    if eids is not None and podcast_ids is None:
+        podcast_ids = backend.podcast_ids_for_episodes(eids)
+    return podcast_ids, eids
+
+
+def _scan_frame(backend: "ParquetBackend", tree: str, table: str, *,
+                columns: Optional[List[str]], ids: List[str],
+                episode_ids: Optional[List[str]],
+                where: Optional[dict], parts: Optional[List[str]] = None):
+    """
+    Read *tree* for *ids* as Arrow, with episode and ``where`` filters applied.
+
+    Filters that can be are pushed into the scan; the rest (list columns,
+    substring matches) are applied to the Arrow table afterwards, before any
+    pandas conversion. Columns read only to filter on are dropped again.
+    """
+    import pyarrow as pa
+    import pyarrow.dataset as pads
+
+    from . import filters
+
+    available = backend.available_columns(table) or schema.table_columns(table)
+    if where:
+        filters.check_columns(where, available, f"the {table} table")
+
+    read_cols = columns
+    if read_cols is not None:
+        read_cols = _with_keys(read_cols, filters.columns_needed(where))
+        if episode_ids is not None:
+            read_cols = _with_keys(read_cols, ["episode_id"])
+
+    tree_schema = backend.tree_schema(tree)
+    expr, rest = (filters.to_expression(where, tree_schema)
+                  if tree_schema is not None else (None, dict(where or {})))
+    if episode_ids is not None:
+        e = pads.field("episode_id").isin(pa.array(episode_ids, pa.string()))
+        expr = e if expr is None else (expr & e)
+
+    result = backend.scan_tree(tree, podcast_ids=ids, columns=read_cols,
+                               parts=parts, filter=expr)
+    if rest and result.num_rows:
+        result = filters.filter_table(result, rest, f"the {table} table")
+    if columns is not None and result.num_columns:
+        keep = [c for c in result.column_names
+                if c in columns or c not in filters.columns_needed(where)]
+        if episode_ids is not None and "episode_id" not in columns:
+            keep = [c for c in keep if c != "episode_id"] or keep
+        result = result.select(keep)
+    return result
+
+
 def turns_frame(backend: "ParquetBackend", columns: Optional[List[str]] = None,
                 *, metrics: bool = False, acoustics: bool = False,
                 speakers: bool = False,
                 podcast_ids: Optional[Iterable[str]] = None,
                 episode_ids: Optional[Iterable[str]] = None,
+                where: Optional[dict] = None,
+                episode_filter: Optional[dict] = None,
                 sort: bool = True,
                 allow_large: bool = False) -> "pd.DataFrame":
     """
@@ -412,9 +509,15 @@ def turns_frame(backend: "ParquetBackend", columns: Optional[List[str]] = None,
             :func:`add_speaker_columns`.
         podcast_ids: Restrict to these podcasts. Intersected with any
             ``subset=`` pinning.
-        episode_ids: Restrict to these episodes. Applied after the read, so it
-            narrows rows but not the podcasts fetched -- pass ``podcast_ids``
-            too if you know them.
+        episode_ids: Restrict to these episodes. When ``podcast_ids`` is not
+            given, the podcasts are worked out from the episodes, so only
+            their row groups are read.
+        where: Filter on turn columns, e.g. ``{"block_kind": "content"}`` or
+            ``{"inferred_speaker_role": ["host", "co_host"]}``; see
+            :mod:`sporc.filters`. Pushed into the scan where possible.
+        episode_filter: Keep only turns of episodes matching these catalog
+            criteria -- the same keywords :meth:`search_episodes` takes, e.g.
+            ``{"where": {"topic_type": "nutrition"}, "start_date": "2020-03-01"}``.
         sort: Order by ``(episode_id, start_time, turn_count)``. Turning this
             off is faster and gives file order.
         allow_large: Skip the size guard.
@@ -441,9 +544,11 @@ def turns_frame(backend: "ParquetBackend", columns: Optional[List[str]] = None,
             turns = turns[(turns.turn_text.str.strip() != "")
                           & (turns.end_time > turns.start_time)]
     """
-    pd = _require_pandas()
+    _require_pandas()
 
-    cols = schema.validate_columns("turns", columns)
+    cols = _validate(backend, "turns", columns)
+    podcast_ids, eids = _resolve_episode_scope(backend, podcast_ids,
+                                               episode_ids, episode_filter)
     ids = backend.resolve_podcast_ids(podcast_ids)
     rows = backend.tree_row_count("turns_text", ids)
     _check_size("turns", cols, rows, what="turns_frame()",
@@ -458,13 +563,11 @@ def turns_frame(backend: "ParquetBackend", columns: Optional[List[str]] = None,
     if sort and read_cols is not None and "start_time" not in read_cols:
         read_cols = read_cols + ["start_time"]
 
-    table = backend.scan_tree("turns_text", podcast_ids=ids, columns=read_cols)
+    table = _scan_frame(backend, "turns_text", "turns", columns=read_cols,
+                        ids=ids, episode_ids=eids, where=where)
     if table.num_rows == 0:
         return _empty_frame("turns", cols)
     df = table.to_pandas()
-
-    if episode_ids is not None:
-        df = df[df["episode_id"].isin(set(episode_ids))]
 
     if metrics:
         df = _join_turn_side(
@@ -487,9 +590,13 @@ def iter_turns_frames(backend: "ParquetBackend",
                       metrics: bool = False, acoustics: bool = False,
                       speakers: bool = False,
                       podcast_ids: Optional[Iterable[str]] = None,
+                      episode_ids: Optional[Iterable[str]] = None,
+                      where: Optional[dict] = None,
+                      episode_filter: Optional[dict] = None,
+                      by: str = "part",
                       sort: bool = True) -> Iterator["pd.DataFrame"]:
     """
-    The same turns, one DataFrame per part file.
+    The same turns, one DataFrame per part file (or per podcast).
 
     For work that genuinely spans the whole corpus. Each part holds on the order
     of a thousand podcasts, so memory is bounded by part size however large the
@@ -503,10 +610,20 @@ def iter_turns_frames(backend: "ParquetBackend",
         for chunk in ds.iter_turns_frames(columns=["inferred_speaker_role"]):
             totals.update(chunk.inferred_speaker_role.value_counts().to_dict())
 
-    Yields nothing if no part covers the requested podcasts.
+    Args:
+        by: ``"part"`` yields one frame per part file. ``"podcast"`` splits
+            each part's frame by podcast and yields those, for analyses that
+            work a show at a time; the reads are the same either way.
+
+    The other arguments are as for :func:`turns_frame`. Yields nothing if no
+    part covers the requested podcasts.
     """
     _require_pandas()
-    cols = schema.validate_columns("turns", columns)
+    if by not in ("part", "podcast"):
+        raise ValueError(f"by must be 'part' or 'podcast', not {by!r}")
+    cols = _validate(backend, "turns", columns)
+    podcast_ids, eids = _resolve_episode_scope(backend, podcast_ids,
+                                               episode_ids, episode_filter)
     ids = backend.resolve_podcast_ids(podcast_ids)
     parts = backend.tree_parts("turns_text", ids)
 
@@ -515,11 +632,14 @@ def iter_turns_frames(backend: "ParquetBackend",
         read_cols = _with_keys(read_cols, _SPEAKER_SOURCES)
     if sort and read_cols is not None and "start_time" not in read_cols:
         read_cols = read_cols + ["start_time"]
+    if by == "podcast" and read_cols is not None:
+        read_cols = _with_keys(read_cols, ["podcast_id"])
 
     logger.info("Iterating %d part file(s) of turns", len(parts))
     for part in parts:
-        table = backend.scan_tree("turns_text", podcast_ids=ids,
-                                  columns=read_cols, parts=[part])
+        table = _scan_frame(backend, "turns_text", "turns", columns=read_cols,
+                            ids=ids, episode_ids=eids, where=where,
+                            parts=[part])
         if table.num_rows == 0:
             continue
         df = table.to_pandas()
@@ -538,7 +658,11 @@ def iter_turns_frames(backend: "ParquetBackend",
             df = _sort_turns(df)
         if speakers:
             df = add_speaker_columns(df, copy=False)
-        yield df.reset_index(drop=True)
+        if by == "part":
+            yield df.reset_index(drop=True)
+        else:
+            for _, chunk in df.groupby("podcast_id", sort=False):
+                yield chunk.reset_index(drop=True)
 
 
 def _side_for_part(backend: "ParquetBackend", tree: str, ids: List[str],
@@ -586,18 +710,106 @@ def turns_dataset(backend: "ParquetBackend", *,
     return pads.dataset(paths, format="parquet")
 
 
+def transcripts_frame(backend: "ParquetBackend",
+                      columns: Optional[List[str]] = None, *,
+                      podcast_ids: Optional[Iterable[str]] = None,
+                      episode_ids: Optional[Iterable[str]] = None,
+                      episode_filter: Optional[dict] = None,
+                      where: Optional[dict] = None,
+                      allow_large: bool = False) -> "pd.DataFrame":
+    """
+    Episode transcripts as a DataFrame, read straight from the episodes tree.
+
+    One row per episode with ``episode_id``, ``podcast_id`` and ``transcript``
+    by default. Ask for other episodes-tree columns with ``columns=``.
+
+    The usual way to use it is with ``episode_filter``, which selects episodes
+    by catalog criteria first and then reads only their podcasts' row groups::
+
+        df = ds.transcripts_frame(episode_filter={
+            "where": {"derived_category": "fringe_alternative"},
+            "start_date": "2020-01-01"})
+
+    Transcripts are the widest column in the corpus (about 30 KB an episode),
+    so the size guard applies as for turns.
+    """
+    _require_pandas()
+    if columns is None:
+        columns = ["episode_id", "podcast_id", "transcript"]
+    cols = _validate(backend, "episodes_full", columns)
+    podcast_ids, eids = _resolve_episode_scope(backend, podcast_ids,
+                                               episode_ids, episode_filter)
+    ids = backend.resolve_podcast_ids(podcast_ids)
+    rows = (len(eids) if eids is not None
+            else backend.tree_row_count("episodes", ids))
+    _check_size("episodes_full", cols, rows, what="transcripts_frame()",
+                allow_large=allow_large)
+    table = _scan_frame(backend, "episodes", "episodes_full", columns=cols,
+                        ids=ids, episode_ids=eids, where=where)
+    if table.num_rows == 0:
+        return _empty_frame("episodes_full", cols)
+    return table.to_pandas().reset_index(drop=True)
+
+
+def words_frame(backend: "ParquetBackend",
+                columns: Optional[List[str]] = None, *,
+                podcast_ids: Optional[Iterable[str]] = None,
+                episode_ids: Optional[Iterable[str]] = None,
+                episode_filter: Optional[dict] = None,
+                where: Optional[dict] = None,
+                sort: bool = True,
+                allow_large: bool = False) -> "pd.DataFrame":
+    """
+    Word-level timings as a DataFrame, for datasets with a ``turns/words`` tree.
+
+    One row per word: ``episode_id``, ``turn_count``, ``word_index``, ``word``,
+    ``start``, ``end``, ``score``, ``speaker``. A words tree is roughly fifteen
+    times the turns tree in rows, so bound the request -- ``episode_ids`` or
+    ``episode_filter`` -- or iterate.
+
+    Raises:
+        IndexNotBuiltError: when the dataset has no words tree, as in SPoRC.
+    """
+    _require_pandas()
+    from .exceptions import IndexNotBuiltError
+
+    if not backend.has_layer("words"):
+        raise IndexNotBuiltError(
+            "This dataset has no turns/words tree. SPoRC does not ship word "
+            "timings; see docs/custom-datasets.md for the format, or "
+            "sporc.phonetics.align_turn() to compute them from audio.")
+    cols = _validate(backend, "words", columns)
+    podcast_ids, eids = _resolve_episode_scope(backend, podcast_ids,
+                                               episode_ids, episode_filter)
+    ids = backend.resolve_podcast_ids(podcast_ids)
+    rows = backend.tree_row_count("words", ids)
+    _check_size("words", cols, rows, what="words_frame()",
+                allow_large=allow_large)
+    table = _scan_frame(backend, "words", "words", columns=cols, ids=ids,
+                        episode_ids=eids, where=where)
+    if table.num_rows == 0:
+        return _empty_frame("words", cols)
+    df = table.to_pandas()
+    if sort:
+        keys = [k for k in ("episode_id", "start", "word_index")
+                if k in df.columns]
+        if keys:
+            df = df.sort_values(keys, kind="stable")
+    return df.reset_index(drop=True)
+
+
 def episodes_frame(backend: "ParquetBackend",
                    columns: Optional[List[str]] = None, *,
                    parse_dates: bool = True,
                    metrics: bool = False,
-                   podcast_ids: Optional[Iterable[str]] = None
-                   ) -> "pd.DataFrame":
+                   podcast_ids: Optional[Iterable[str]] = None,
+                   **criteria) -> "pd.DataFrame":
     """
     The episode catalog for the current view, as a DataFrame.
 
     Reads ``metadata/episode_catalog.parquet``, not the episodes tree: the
     catalog has everything below except the transcripts, and the transcripts are
-    why that tree is 16 GB.
+    why that tree is 16 GB. For transcripts see :func:`transcripts_frame`.
 
     Args:
         columns: Project to these columns.
@@ -606,19 +818,23 @@ def episodes_frame(backend: "ParquetBackend",
             the raw column is a trap -- see :func:`parse_episode_dates`.
         metrics: Left-join ``metadata/episode_metrics.parquet``.
         podcast_ids: Restrict to these podcasts.
+        **criteria: Anything :meth:`search_episodes` accepts: ``where``,
+            ``podcast_where``, ``start_date``/``end_date``, ``category``,
+            ``host_name`` and the rest. Filtering happens on the memory-mapped
+            catalog before anything becomes a DataFrame, so a filter that keeps
+            a thousand rows costs a thousand rows of pandas.
 
     Note:
         Honours ``subset=`` pinning. Use ``catalog("episodes")`` for the
         corpus-wide catalog regardless of the loaded slice.
     """
-    pd = _require_pandas()
-    cols = schema.validate_columns("episodes", columns)
-
-    df = backend.restricted_episode_frame(columns=cols)
-
+    _require_pandas()
+    cols = _validate(backend, "episodes", columns)
     if podcast_ids is not None:
-        wanted = set(backend.resolve_podcast_ids(podcast_ids))
-        df = df[df["podcast_id"].isin(wanted)]
+        criteria["podcast_ids"] = list(backend.resolve_podcast_ids(podcast_ids))
+    if parse_dates and cols is not None and "episode_date" not in cols:
+        parse_dates = False
+    df = backend.episode_view(columns=cols, **criteria).to_pandas()
 
     if parse_dates:
         df = parse_episode_dates(df, copy=False)
@@ -633,28 +849,24 @@ def episodes_frame(backend: "ParquetBackend",
 
 def podcasts_frame(backend: "ParquetBackend",
                    columns: Optional[List[str]] = None, *,
-                   podcast_ids: Optional[Iterable[str]] = None
-                   ) -> "pd.DataFrame":
+                   podcast_ids: Optional[Iterable[str]] = None,
+                   **criteria) -> "pd.DataFrame":
     """
     The podcast catalog for the current view, as a DataFrame.
+
+    Takes the criteria :meth:`search_podcasts` does -- ``where`` over any
+    podcast-catalog column, ``category``, ``host_name`` and so on.
 
     Note:
         Honours ``subset=`` pinning. ``pod_description`` is the wide column
         here; leave it out unless you need it.
     """
     _require_pandas()
-    cols = schema.validate_columns("podcasts", columns)
-
-    backend._ensure_podcast_df()
-    # Copy, always. This frame is the backend's own cached catalog; handing back
-    # a view would let `df["x"] = ...` in a notebook cell change what
-    # search_episodes() sees afterwards.
-    df = backend._podcast_df
-    wanted = set(backend.resolve_podcast_ids(podcast_ids))
-    if len(wanted) != len(df):
-        df = df[df["podcast_id"].isin(wanted)]
-    df = df[cols].copy() if cols else df.copy()
-    return df.reset_index(drop=True)
+    cols = _validate(backend, "podcasts", columns)
+    if podcast_ids is not None:
+        criteria["podcast_ids"] = list(podcast_ids)
+    return backend.podcast_view(columns=cols, **criteria).to_pandas(
+        ).reset_index(drop=True)
 
 
 def episode_metrics_frame(backend: "ParquetBackend",
@@ -905,3 +1117,252 @@ def window_frame(backend: "ParquetBackend", size: int = 12, overlap: int = 0,
     return window_frame_from_turns(
         turns, size=size, overlap=overlap, text=text, separator=separator,
         partial=partial, columns=columns, sort=False)
+
+
+# ---------------------------------------------------------------------------
+# People
+# ---------------------------------------------------------------------------
+
+def speakers_frame(backend: "ParquetBackend",
+                   columns: Optional[List[str]] = None, *,
+                   podcast_ids: Optional[Iterable[str]] = None,
+                   episode_ids: Optional[Iterable[str]] = None,
+                   person_ids: Optional[Iterable[str]] = None,
+                   where: Optional[dict] = None) -> "pd.DataFrame":
+    """
+    The speaker table: one row per diarized voice per episode.
+
+    Only for datasets that ship ``metadata/speakers.parquet``, which SPoRC lacks.
+    Honours ``subset=`` pinning.
+    """
+    _require_pandas()
+    return backend.speakers_view(
+        columns=columns, podcast_ids=podcast_ids, episode_ids=episode_ids,
+        person_ids=person_ids, where=where).to_pandas()
+
+
+def appearances_frame(backend: "ParquetBackend",
+                      columns: Optional[List[str]] = None, *,
+                      podcast_ids: Optional[Iterable[str]] = None,
+                      episode_ids: Optional[Iterable[str]] = None,
+                      person_ids: Optional[Iterable[str]] = None,
+                      where: Optional[dict] = None) -> "pd.DataFrame":
+    """
+    One row per person per episode, with their role there.
+
+    From ``metadata/appearances.parquet``, or derived from the speaker table
+    when the dataset has no appearances file. Honours ``subset=`` pinning.
+    """
+    _require_pandas()
+    return backend.appearances_view(
+        columns=columns, podcast_ids=podcast_ids, episode_ids=episode_ids,
+        person_ids=person_ids, where=where).to_pandas()
+
+
+def persons_frame(backend: "ParquetBackend",
+                  columns: Optional[List[str]] = None, *,
+                  person_ids: Optional[Iterable[str]] = None,
+                  where: Optional[dict] = None) -> "pd.DataFrame":
+    """The person table, one row per ``person_id``."""
+    _require_pandas()
+    return backend.persons_view(columns=columns, person_ids=person_ids,
+                                where=where).to_pandas()
+
+
+def person_turns(backend: "ParquetBackend", person_ids,
+                 columns: Optional[List[str]] = None, *,
+                 where: Optional[dict] = None,
+                 sort: bool = True,
+                 allow_large: bool = False) -> "pd.DataFrame":
+    """
+    Every turn spoken by the given people, across episodes and podcasts.
+
+    Reads only the row groups of the podcasts they appear on. When the turns
+    carry a ``person_id`` column it is used directly; that column is typically
+    set only where the attribution was trusted, so this is the conservative
+    answer. Otherwise a turn is theirs when its first speaker label is a label
+    the speaker table attributes to them in that episode.
+
+    Adds a ``person_id`` column either way.
+
+    Args:
+        person_ids: One id or several.
+        columns: Turn columns to return; ``person_id`` and the keys are added.
+        where: Further filters on turn columns, e.g.
+            ``{"block_kind": "content"}`` to leave out adverts.
+    """
+    pd = _require_pandas()
+    if isinstance(person_ids, str):
+        person_ids = [person_ids]
+    person_ids = list(dict.fromkeys(person_ids))
+    targets = backend.person_turn_targets(person_ids).to_pandas()
+    cols = _validate(backend, "turns", columns)
+    if targets.empty:
+        return _empty_frame("turns", (cols or schema.table_columns("turns"))
+                            + ["person_id"])
+
+    pids = list(dict.fromkeys(targets["podcast_id"]))
+    eids = list(dict.fromkeys(targets["episode_id"]))
+    turn_schema = backend.tree_schema("turns_text")
+    has_column = turn_schema is not None and "person_id" in turn_schema.names
+
+    if has_column:
+        w = dict(where or {})
+        w["person_id"] = person_ids
+        read = _with_keys(cols, ["person_id"]) if cols else cols
+        return turns_frame(backend, read, podcast_ids=pids, episode_ids=eids,
+                           where=w, sort=sort, allow_large=allow_large)
+
+    read = _with_keys(cols, ["episode_id", "speaker"]) if cols else cols
+    df = turns_frame(backend, read, podcast_ids=pids, episode_ids=eids,
+                     where=where, sort=sort, allow_large=allow_large)
+    if df.empty:
+        df["person_id"] = pd.Series(dtype="object")
+        return df
+    df["_label"] = df["speaker"].str[0]
+    labels = targets[["episode_id", "label", "person_id"]].drop_duplicates(
+        subset=["episode_id", "label"])
+    out = df.merge(labels, left_on=["episode_id", "_label"],
+                   right_on=["episode_id", "label"], how="inner")
+    out = out.drop(columns=["_label", "label"])
+    if cols is not None and "speaker" not in cols:
+        out = out.drop(columns=["speaker"])
+    return out.reset_index(drop=True)
+
+
+def _scope_filter(backend: "ParquetBackend", df: "pd.DataFrame",
+                  include_show_scoped: bool, require_corroborated: bool
+                  ) -> "pd.DataFrame":
+    from .persons import CORROBORATED_SCOPES
+
+    if require_corroborated:
+        keep = backend.person_ids_with_scope(CORROBORATED_SCOPES)
+        return df[df["person_id"].isin(keep)]
+    if not include_show_scoped:
+        drop = backend.show_scoped_person_ids()
+        if drop:
+            return df[~df["person_id"].isin(drop)]
+    return df
+
+
+def person_network(backend: "ParquetBackend", kind: str = "host_guest", *,
+                   roles: Optional[Iterable[str]] = None,
+                   podcast_ids: Optional[Iterable[str]] = None,
+                   min_episodes: int = 1,
+                   include_show_scoped: bool = False,
+                   require_corroborated: bool = False) -> "pd.DataFrame":
+    """
+    Networks of people and podcasts, as an edge list.
+
+    Built from the appearances table, so one edge counts episodes in which
+    both ends actually spoke.
+
+    Kinds:
+        ``"host_guest"``: host (or co-host) to guest, per episode. Columns
+            ``host``, ``guest``, ``n_episodes``, ``n_podcasts``.
+        ``"cooccurrence"``: people who spoke in the same episode, unordered.
+            ``person_a``, ``person_b``, ``n_episodes``.
+        ``"person_podcast"``: the bipartite graph of people and the podcasts
+            they spoke on. ``person_id``, ``podcast_id``, ``n_episodes``,
+            ``roles``.
+        ``"shared_person"``: podcasts linked by people who spoke on both.
+            ``podcast_a``, ``podcast_b``, ``n_persons``. This is the guest
+            circulation network; pass ``roles=["guest"]`` to count guests only.
+
+    Args:
+        roles: Keep only appearances in these roles (``host_guest`` uses its
+            own role split and ignores this).
+        podcast_ids: Restrict to appearances on these podcasts.
+        min_episodes: Drop edges seen in fewer episodes (``n_persons`` for
+            ``shared_person``).
+        include_show_scoped: People with ``scope == "show"`` are only known to
+            be one person within one podcast, so the kinds that link podcasts
+            (``person_podcast``, ``shared_person``) leave them out unless this
+            is set. People scoped ``"name"`` -- one full name treated as one
+            person -- stay in.
+        require_corroborated: Keep only people whose cross-show identity was
+            corroborated (scope ``cross_show`` or ``cross_show_text``).
+    """
+    pd = _require_pandas()
+    import numpy as np
+
+    from .constants import GUEST_ROLES, HOST_ROLES
+
+    cols = ["episode_id", "podcast_id", "person_id", "role"]
+    apps = backend.appearances_view(columns=cols,
+                                    podcast_ids=podcast_ids).to_pandas()
+    apps = apps[apps["person_id"].notna()]
+    links_podcasts = kind in ("person_podcast", "shared_person")
+    if links_podcasts or require_corroborated:
+        apps = _scope_filter(backend, apps, include_show_scoped or
+                             not links_podcasts, require_corroborated)
+    if roles is not None and kind != "host_guest":
+        apps = apps[apps["role"].isin(list(roles))]
+
+    if kind == "host_guest":
+        hosts = apps[apps["role"].isin(HOST_ROLES)][
+            ["episode_id", "podcast_id", "person_id"]]
+        guests = apps[apps["role"].isin(GUEST_ROLES)][
+            ["episode_id", "person_id"]]
+        pairs = hosts.merge(guests, on="episode_id", suffixes=("_h", "_g"))
+        pairs = pairs[pairs["person_id_h"] != pairs["person_id_g"]]
+        out = pairs.groupby(["person_id_h", "person_id_g"]).agg(
+            n_episodes=("episode_id", "nunique"),
+            n_podcasts=("podcast_id", "nunique")).reset_index()
+        out = out.rename(columns={"person_id_h": "host", "person_id_g": "guest"})
+        out = out[out["n_episodes"] >= min_episodes]
+    elif kind == "cooccurrence":
+        # Integer codes before the self-join: at millions of appearances the
+        # pairs table is the large object, and strings would make it several
+        # times larger.
+        ep_codes, _ = pd.factorize(apps["episode_id"])
+        p_codes, people = pd.factorize(apps["person_id"])
+        slim = pd.DataFrame({"e": ep_codes.astype(np.int32),
+                             "p": p_codes.astype(np.int32)}).drop_duplicates()
+        pairs = slim.merge(slim, on="e")
+        pairs = pairs[pairs["p_x"] < pairs["p_y"]]
+        out = pairs.groupby(["p_x", "p_y"]).size().reset_index(
+            name="n_episodes")
+        out = out[out["n_episodes"] >= min_episodes]
+        out = pd.DataFrame({"person_a": people[out["p_x"].to_numpy()],
+                            "person_b": people[out["p_y"].to_numpy()],
+                            "n_episodes": out["n_episodes"].to_numpy()})
+    elif kind == "person_podcast":
+        out = apps.groupby(["person_id", "podcast_id"]).agg(
+            n_episodes=("episode_id", "nunique"),
+            roles=("role", lambda r: sorted(set(r.dropna())))).reset_index()
+        out = out[out["n_episodes"] >= min_episodes]
+    elif kind == "shared_person":
+        bip = apps[["person_id", "podcast_id"]].drop_duplicates()
+        multi = bip.groupby("person_id")["podcast_id"].transform("size") > 1
+        bip = bip[multi]
+        p_codes, shows = pd.factorize(bip["podcast_id"])
+        slim = pd.DataFrame({"person": bip["person_id"].to_numpy(),
+                             "s": p_codes.astype(np.int32)})
+        pairs = slim.merge(slim, on="person")
+        pairs = pairs[pairs["s_x"] < pairs["s_y"]]
+        out = pairs.groupby(["s_x", "s_y"]).size().reset_index(name="n_persons")
+        out = out[out["n_persons"] >= min_episodes]
+        out = pd.DataFrame({"podcast_a": shows[out["s_x"].to_numpy()],
+                            "podcast_b": shows[out["s_y"].to_numpy()],
+                            "n_persons": out["n_persons"].to_numpy()})
+    else:
+        raise ValueError(
+            f"kind must be one of host_guest, cooccurrence, person_podcast, "
+            f"shared_person; got {kind!r}")
+    return out.reset_index(drop=True)
+
+
+def speaker_embeddings(backend: "ParquetBackend", *,
+                       person_ids: Optional[Iterable[str]] = None,
+                       episode_ids: Optional[Iterable[str]] = None,
+                       podcast_ids: Optional[Iterable[str]] = None,
+                       normalize: bool = False):
+    """``(keys, matrix)`` of voice embeddings; see the backend method."""
+    _require_pandas()
+    if isinstance(person_ids, str):
+        person_ids = [person_ids]
+    return backend.speaker_embeddings(person_ids=person_ids,
+                                      episode_ids=episode_ids,
+                                      podcast_ids=podcast_ids,
+                                      normalize=normalize)

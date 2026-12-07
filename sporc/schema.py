@@ -85,6 +85,20 @@ TABLES: Dict[str, TableSpec] = {
     "hostname_index": TableSpec("catalog", "hostname_index",
                                 ("hostname", "podcast_id")),
     "shard_map": TableSpec("catalog", "shard_map", ("podcast_id", "tree")),
+
+    # Optional layers. SPoRC ships none of these; a derived corpus built in
+    # the same layout can add any of them, and the features that read them
+    # switch on when the file is present. See docs/custom-datasets.md.
+    "words": TableSpec("tree", "words", ("episode_id", "turn_count", "word_index"),
+                       ("episode_id", "start", "word_index")),
+    "speakers": TableSpec("catalog", "speakers", ("episode_id", "label")),
+    "persons": TableSpec("catalog", "persons", ("person_id",)),
+    "person_shows": TableSpec("catalog", "person_shows",
+                              ("person_id", "podcast_id")),
+    "appearances": TableSpec("catalog", "appearances",
+                             ("episode_id", "person_id")),
+    "speaker_embeddings": TableSpec("catalog", "speaker_embeddings",
+                                    ("episode_id", "label")),
 }
 
 #: Other names people reasonably reach for, mapped to the canonical one. The
@@ -102,13 +116,19 @@ ALIASES: Dict[str, str] = {
     "podcast": "podcasts",
     "acoustic": "acoustics",
     "audio": "acoustics",
+    "word": "words",
+    "turns_words": "words",
+    "speaker": "speakers",
+    "person": "persons",
+    "appearance": "appearances",
+    "embeddings": "speaker_embeddings",
 }
 
 #: Trees that carry a ``podcast_id`` column. ``turns_metrics`` does not, which
 #: is why a podcast filter cannot be pushed into a scan of it -- the join to the
 #: text turns is what narrows it.
 TREE_HAS_PODCAST_ID: FrozenSet[str] = frozenset({
-    "episodes", "turns_text", "acoustics"})
+    "episodes", "turns_text", "acoustics", "words"})
 
 #: Catalogs that ship with the dataset metadata, and what to say when one is
 #: missing. Two different situations: most simply arrive with any Hub-backed
@@ -120,6 +140,20 @@ CATALOG_HINTS: Dict[str, str] = {
     "episode_metrics": (
         "Build it with: python scripts/build_indexes.py "
         "--data-dir {data_dir} --phase 2"),
+    "speakers": (
+        "SPoRC does not ship a speaker table. A dataset that has one puts it at "
+        "metadata/speakers.parquet; see docs/custom-datasets.md."),
+    "persons": (
+        "SPoRC does not ship a person table; identity there is the inferred "
+        "speaker name. See docs/custom-datasets.md for the format."),
+    "person_shows": (
+        "Optional. See docs/custom-datasets.md for the format."),
+    "appearances": (
+        "Optional; when absent, appearances are derived from "
+        "metadata/speakers.parquet."),
+    "speaker_embeddings": (
+        "SPoRC does not ship speaker embeddings. See docs/custom-datasets.md "
+        "for the format."),
     "_default": (
         "It ships with the dataset metadata; update to a dataset build that "
         "includes it."),
@@ -389,7 +423,69 @@ _EPISODE_NAME_INDEX = _cols(
     ("episode_id", "string", 73, "Episode the name appears in."),
 )
 
+_WORDS = _cols(
+    ("episode_id", "string", 73, "Episode the word belongs to."),
+    ("podcast_id", "string", 69, "Podcast the episode belongs to."),
+    ("turn_count", "int32", 4, "Turn the word falls in; joins to turns."),
+    ("word_index", "int32", 4, "Position of the word within its turn."),
+    ("word", "string", 55, "The word as transcribed."),
+    ("start", "float64", 8, "Start of the word, seconds from episode start."),
+    ("end", "float64", 8, "End of the word, seconds from episode start."),
+    ("score", "float64", 8, "Aligner confidence for the word, 0-1."),
+    ("speaker", "string", 60, "Diarization label the word was assigned to."),
+)
+_SPEAKERS = _cols(
+    ("episode_id", "string", 73, "Episode the speaker was diarized in."),
+    ("podcast_id", "string", 69, "Podcast the episode belongs to."),
+    ("label", "string", 60,
+     "Diarization label within the episode (SPEAKER_00, ...). Names a voice "
+     "in one episode only."),
+    ("person_id", "string", 70,
+     "The person this voice was attributed to; null for an unattributed voice. "
+     "Opaque and specific to one release of the dataset."),
+    ("role", "string", 55, "Role in this episode: host, co_host, guest, ..."),
+    ("name", "string", 70, "Display name, where known."),
+    ("sec", "float64", 8, "Seconds this speaker talked in the episode."),
+)
+_PERSONS = _cols(
+    ("person_id", "string", 70, "Unique. Opaque; do not parse it."),
+    ("name", "string", 70, "Display name."),
+    ("name_normalized", "string", 70, "Lowercased name, what lookups match."),
+    ("scope", "string", 60,
+     "How far the identity reaches: 'show' means established on one podcast "
+     "only and not known to be the same person anywhere else; 'cross_show' "
+     "and 'cross_show_text' were corroborated across podcasts."),
+    ("variants", "list<string>", 120, "Other spellings and forms seen."),
+)
+_PERSON_SHOWS = _cols(
+    ("person_id", "string", 70, "Person."),
+    ("podcast_id", "string", 69, "Podcast they appear on."),
+    ("role", "string", 55, "Their usual role on that podcast."),
+)
+_APPEARANCES = _cols(
+    ("episode_id", "string", 73, "Episode."),
+    ("podcast_id", "string", 69, "Podcast the episode belongs to."),
+    ("person_id", "string", 70, "Person who spoke in it."),
+    ("role", "string", 55, "Their role in this episode."),
+    ("sec", "float64", 8, "Seconds they spoke."),
+)
+_SPEAKER_EMBEDDINGS = _cols(
+    ("episode_id", "string", 73, "Episode."),
+    ("podcast_id", "string", 69, "Podcast the episode belongs to."),
+    ("label", "string", 60, "Diarization label within the episode."),
+    ("person_id", "string", 70, "Attributed person, or null."),
+    ("embedding", "fixed_size_list<float>", 800,
+     "Voice embedding for this speaker in this episode (e.g. an ECAPA "
+     "centroid). Every row has the same length."),
+)
+
 COLUMNS: Dict[str, "OrderedDict[str, ColumnSpec]"] = {
+    "words": _WORDS,
+    "speakers": _SPEAKERS,
+    "persons": _PERSONS,
+    "person_shows": _PERSON_SHOWS,
+    "appearances": _APPEARANCES,
+    "speaker_embeddings": _SPEAKER_EMBEDDINGS,
     "turns": _TURNS,
     "turns_metrics": _TURNS_METRICS,
     "acoustics": _ACOUSTICS,
@@ -472,7 +568,8 @@ def table_columns(table: str) -> List[str]:
     return list(COLUMNS[resolve_table(table)])
 
 
-def validate_columns(table: str, columns: Optional[Iterable[str]]
+def validate_columns(table: str, columns: Optional[Iterable[str]],
+                     extra: Optional[Iterable[str]] = None
                      ) -> Optional[List[str]]:
     """
     Check *columns* against *table*, returning them as a list.
@@ -484,13 +581,19 @@ def validate_columns(table: str, columns: Optional[Iterable[str]]
     does nothing -- so it is worth refusing at the point of the call rather than
     after a part file has been downloaded.
 
+    *extra* adds columns the registry does not describe but the dataset on
+    disk has. A derived corpus can carry columns SPoRC never had, and refusing
+    them would make the frame API unusable on it.
+
     Raises:
         ValueError: naming the unknown columns and their closest matches.
     """
     if columns is None:
         return None
     canonical = resolve_table(table)
-    known = COLUMNS[canonical]
+    known = list(COLUMNS[canonical])
+    if extra:
+        known += [c for c in extra if c not in COLUMNS[canonical]]
     requested = list(columns)
     if not requested:
         raise ValueError(

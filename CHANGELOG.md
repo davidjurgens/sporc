@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.3.0
+
+The catalogs are now memory-mapped Arrow rather than pandas, so the client
+scales to ten million episodes. Up to 1.2 the backend read the episode catalog
+into a DataFrame at startup and built a Python dict from every episode id to
+its row, which is fine at 1.1 million episodes and would take several gigabytes
+at ten. Now each catalog is copied once into an Arrow IPC file and mapped on
+every later load. Lookups go through numpy arrays cached beside it: podcast
+codes, episodes grouped by podcast, and sorted ids for binary search. On a
+synthetic catalog of 10M episodes over 1M podcasts, a warm start takes about
+5 seconds and peaks at 0.5 GB, a filter over all ten million rows takes 2-5
+seconds, and walking two million matching keys takes about 7. When the dataset
+directory is read-only the cache goes under `~/.cache/sporc/catalogs`;
+`SPORC_CACHE_DIR` overrides both.
+
+**`where=` filters on any column.** `search_episodes`, `iterate_episodes`,
+`episodes_frame`, the new `search_podcasts`, `podcasts_frame` and every tree
+reader take `where={column: filter}`, where a filter is a value, a list (any
+of), a `(low, high)` range, `None` (is null), or a dict naming the operation.
+List columns test membership. Episode reads add `podcast_where=`,
+`start_date`/`end_date` (a bare end date covers the whole day) and
+`date_column=`; tree reads add `episode_filter=`, which selects episodes by
+catalog criteria and reads only their podcasts' row groups. Unknown column
+names raise with the closest matches. See `docs/guides/filtering.md`.
+
+**Columns sporc does not know about are kept.** Extra catalog columns are on
+`Podcast.extra` and `Episode.extra`, extra turn columns on `Turn.extra`, and
+all three have `get(name)`. `Turn.person_id` and `Turn.block_kind` are read
+when present, and `Episode.content_turns()` leaves out adverts, intros, outros
+and ASR loops by `block_kind`.
+
+**Co-hosts are hosts.** `Turn.is_host` and `Episode.get_host_turns()` accept
+`co_host` and its spellings, through the exported `HOST_ROLES`.
+
+**People.** A dataset can ship a person layer (`speakers`, `persons`,
+`person_shows`, `appearances`, `speaker_embeddings` in `metadata/`).
+`get_person()`, `search_persons()`, `speakers_frame()`,
+`appearances_frame()`, `persons_frame()`, `person_turns()`,
+`person_network()` and `speaker_embeddings()` read it. People scoped to one
+show are left out of the networks that link podcasts unless asked for, and
+`require_corroborated=True` keeps only cross-show identities. SPoRC itself has
+no person layer and is unaffected. See `docs/guides/people.md`.
+
+**Word timings.** An optional `turns/words` tree is read by `words_frame()` and
+`Episode.words_frame()`.
+
+**SQL.** `ds.duckdb()` returns a DuckDB connection with a view per table, and
+`ds.sql(query)` returns a DataFrame. Views honour `subset=` pinning, and tree
+views read only local parts unless made with `download=True`. DuckDB stays
+optional.
+
+**Lookups by id.** `get_episode(episode_id)` and `get_podcast(podcast_id)`.
+
+**`parse_dates` reads ISO dates.** `episodes_frame(parse_dates=True)` and
+`parse_episode_dates()` used to assume SPoRC's millisecond-epoch strings and
+turned every ISO-8601 date into `NaT`. They now use the parser behind the date
+filters.
+
+**`search_turns` without the index is faster.** The scan reads only the columns
+a hit returns and parallelises across part files. A search with `episode_id`
+reads that episode's row group alone. In `exact` and `regex` mode it stops once
+it has `offset + limit` hits.
+
+**`get_dataset_statistics()`** works on catalogs without `language` or the
+category columns, and no longer materialises the whole catalog for a pinned
+view.
+
+**`scripts/validate_layout.py`** checks a directory against the layout: the
+catalogs, the shard map, that ids resolve across tables, the person layer, and
+the manifest. It needs only pyarrow. `docs/custom-datasets.md` documents the
+format.
+
 ## 1.2.0
 
 There is now a way to get a table out of the library. `turns_frame()`,

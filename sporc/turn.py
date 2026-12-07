@@ -6,7 +6,7 @@ import math
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass
 
-from .constants import PLACEHOLDER_SPEAKERS
+from .constants import GUEST_ROLES, HOST_ROLES, PLACEHOLDER_SPEAKERS
 
 
 @dataclass
@@ -75,6 +75,15 @@ class Turn:
     # Episode reference
     mp3_url: Optional[str] = None
 
+    # Cross-episode identity, where the dataset has one (a ``person_id``
+    # column in turns/text). None in SPoRC, where identity is the inferred name.
+    person_id: Optional[str] = None
+
+    # Columns the dataset carries that this class has no field for, by name:
+    # ``block_kind`` or ``attribution`` in a derived corpus, say. None rather
+    # than an empty dict when there are none, so a turn costs nothing extra.
+    extra: Optional[Dict[str, Any]] = None
+
     def __post_init__(self):
         """Validate turn data after initialization."""
         if self.start_time < 0:
@@ -117,13 +126,35 @@ class Turn:
 
     @property
     def is_host(self) -> bool:
-        """Check if the primary speaker is inferred to be a host."""
-        return self.inferred_speaker_role == "host"
+        """
+        Whether the speaker is inferred to be a host.
+
+        Any role in :data:`sporc.constants.HOST_ROLES` counts, so a co-host is
+        a host here.
+        """
+        return self.inferred_speaker_role in HOST_ROLES
 
     @property
     def is_guest(self) -> bool:
-        """Check if the primary speaker is inferred to be a guest."""
-        return self.inferred_speaker_role == "guest"
+        """Whether the speaker is inferred to be a guest."""
+        return self.inferred_speaker_role in GUEST_ROLES
+
+    @property
+    def block_kind(self) -> Optional[str]:
+        """
+        What kind of audio this turn comes from, where the dataset says.
+
+        ``content`` for the conversation, or a value from
+        :data:`sporc.constants.NON_CONTENT_BLOCK_KINDS`. None when the dataset
+        has no ``block_kind`` column, which includes SPoRC itself.
+        """
+        return (self.extra or {}).get("block_kind")
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """A field or an extra column by name, or *default*."""
+        if name in self.__dataclass_fields__:
+            return getattr(self, name)
+        return (self.extra or {}).get(name, default)
 
     @property
     def has_inferred_speaker(self) -> bool:
@@ -259,6 +290,8 @@ class Turn:
             'words_per_second': self.words_per_second,
             'audio_features': self.get_audio_features(),
             'mp3_url': self.mp3_url,
+            'person_id': self.person_id,
+            'extra': dict(self.extra or {}),
         }
 
     def __str__(self) -> str:

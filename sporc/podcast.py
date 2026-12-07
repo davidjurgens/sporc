@@ -38,6 +38,10 @@ class Podcast:
     last_update: Optional[int] = None
     oldest_episode_date: Optional[str] = None
 
+    # Podcast-catalog columns this class has no field for, by name. None when
+    # the dataset has only the standard columns.
+    extra: Optional[Dict[str, Any]] = field(default=None, repr=False)
+
     # Set from the catalog when the backend builds the podcast. Absent on
     # hand-built objects, where podcast_id derives it from rss_url instead.
     _podcast_id: Optional[str] = field(default=None, repr=False)
@@ -476,6 +480,12 @@ class Podcast:
         return (f"Podcast(title='{self.title}', num_episodes={self.num_episodes}, "
                 f"total_duration_hours={self.total_duration_hours:.1f}, "
                 f"host_names={self.host_names})")
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """A field or an extra catalog column by name, or *default*."""
+        if name in self.__dataclass_fields__ and not name.startswith("_"):
+            return getattr(self, name)
+        return (self.extra or {}).get(name, default)
 
     def __len__(self) -> int:
         """Return the number of episodes in this podcast."""

@@ -68,6 +68,24 @@ def is_placeholder_speaker(value: Optional[str]) -> bool:
     return value in PLACEHOLDER_SPEAKERS or bool(ANON_SPEAKER_RE.match(value))
 
 
+#: Role values that count as a host. SPoRC itself only ever writes ``host``;
+#: derived corpora label co-hosts separately, and a co-host is still a host
+#: for any question about who runs the show. ``Turn.is_host``,
+#: ``Episode.get_host_turns`` and ``add_speaker_columns`` all read this set,
+#: while ``get_turns_by_role("host")`` still matches the exact string.
+HOST_ROLES = frozenset({"host", "co_host", "co-host", "cohost"})
+
+#: Role values that count as a guest.
+GUEST_ROLES = frozenset({"guest"})
+
+#: ``block_kind`` values that are not the conversation itself: inserted
+#: adverts, a show's recorded intro and outro, and ASR loops (the recogniser
+#: repeating a phrase it is stuck on). ``Episode.content_turns()`` leaves these
+#: out. Only datasets that carry a ``block_kind`` column have them.
+NON_CONTENT_BLOCK_KINDS = frozenset({"inserted_ad", "show_intro", "show_outro",
+                                     "asr_loop"})
+
+
 # Apple Podcasts Categories
 # Source: https://podcasters.apple.com/support/1691-apple-podcasts-categories
 

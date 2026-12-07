@@ -18,12 +18,21 @@ import warnings
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+import numpy as np
 import pyarrow as pa
-import pyarrow.feather as feather
 import pyarrow.parquet as pq
 
+from . import filters
+from .catalog_store import (
+    EpisodeCatalog,
+    as_pylist,
+    file_signature,
+    mapped_table,
+    resolve_cache_dir,
+)
 from .episode import Episode
 from .exceptions import DatasetAccessError, IndexNotBuiltError, NotFoundError
+from .persons import PersonMixin
 from .podcast import Podcast
 from .source import DataSource, LocalDataSource
 from .turn import Turn
@@ -32,7 +41,13 @@ logger = logging.getLogger(__name__)
 
 # Version tag embedded in the cache so that code changes automatically
 # invalidate stale caches.
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
+
+# The catalogs the pickled index cache is derived from. Only these are hashed
+# to validate it: hashing every file in metadata/ made a cache check cost as
+# much as reading a large side table, and none of the others feed the cache.
+_INDEXED_CATALOGS = ("podcast_catalog.parquet", "episode_catalog.parquet",
+                     "category_index.parquet", "hostname_index.parquet")
 
 # Podcast episode-partitions held in memory. Small, because the partitions carry
 # full transcripts; enough, because access is podcast-ordered -- iterating a
@@ -63,21 +78,122 @@ _EPISODE_CRITERIA = frozenset({
     "host_name", "guest_name", "category", "subcategory", "language",
     "podcast_name", "podcast_id",
     "min_overlap_prop_duration", "max_overlap_prop_duration",
+    # Generic filters: any catalog column, the podcast catalog through
+    # podcast_where, and a publication-date range.
+    "where", "podcast_where", "start_date", "end_date", "date_column",
+    "podcast_ids", "episode_ids",
+})
+
+# What search_podcasts() filters on.
+_PODCAST_CRITERIA = frozenset({
+    "where", "category", "subcategory", "host_name", "guest_name",
+    "podcast_name", "language", "podcast_ids",
 })
 
 
-class ParquetBackend:
+def _missing(value: Any) -> bool:
+    return value is None or (isinstance(value, float) and value != value)
+
+
+def _text(value: Any, default: str = "") -> str:
+    """*value* as a string, with null and NaN read as *default*, not "None"."""
+    return default if _missing(value) else str(value)
+
+
+def _number(value: Any, default: float) -> float:
+    """*value* as a float, with null, NaN and junk read as *default*."""
+    if _missing(value):
+        return default
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if out != out else out
+
+
+def _extra(row: Dict[str, Any], known: frozenset) -> Optional[Dict[str, Any]]:
+    """The entries of *row* that no dataclass field accounts for."""
+    out = {k: v for k, v in row.items() if k not in known}
+    return out or None
+
+
+def _known_columns(*tables: str, also=()) -> frozenset:
+    from . import schema
+
+    names = set(also)
+    for t in tables:
+        names.update(schema.COLUMNS[t])
+    return frozenset(names)
+
+
+_KNOWN: Dict[str, frozenset] = {}
+
+
+def _known_episode_columns() -> frozenset:
+    if "episodes" not in _KNOWN:
+        _KNOWN["episodes"] = _known_columns(
+            "episodes", "episodes_full", also=("podcast_id", "episode_id"))
+    return _KNOWN["episodes"]
+
+
+def _known_podcast_columns() -> frozenset:
+    if "podcasts" not in _KNOWN:
+        _KNOWN["podcasts"] = _known_columns("podcasts")
+    return _KNOWN["podcasts"]
+
+
+def _known_turn_columns() -> frozenset:
+    if "turns" not in _KNOWN:
+        _KNOWN["turns"] = _known_columns(
+            "turns", "acoustics",
+            also=("word_count", "mp3_url", "person_id", "podcast_id",
+                  "episode_id", "turn_count_audio"))
+    return _KNOWN["turns"]
+
+
+def _to_epoch_ms(value: Any) -> float:
+    """A date-like value as epoch milliseconds (UTC when naive)."""
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        v = float(value)
+        return v * 1000.0 if abs(v) < 1e11 else v
+    import pandas as pd
+
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return (ts - pd.Timestamp(0, tz="UTC")) / pd.Timedelta(milliseconds=1)
+
+
+def _end_bound_ms(value: Any):
+    """
+    Upper date bound as ``(ms, inclusive)``.
+
+    A bare date covers the whole of that day, so ``end_date="2021-06-30"``
+    includes an episode published that afternoon. Anything with a time of day
+    is taken literally.
+    """
+    import datetime as _dt
+
+    is_day = (isinstance(value, _dt.date) and not isinstance(value, _dt.datetime)) \
+        or (isinstance(value, str) and len(value.strip()) == 10)
+    if is_day:
+        return _to_epoch_ms(value) + 86_400_000.0, False
+    return _to_epoch_ms(value), True
+
+
+class ParquetBackend(PersonMixin):
     """
     Backend that reads from a partitioned Parquet layout produced by
     ``scripts/convert_to_parquet.py``.
 
-    At startup it loads lightweight dict indexes into memory for O(1)
-    lookups.  The heavier catalog DataFrames (used only for search /
-    statistics) are loaded lazily on first use.
+    At startup it loads podcast-level dict indexes (one entry per podcast) for
+    O(1) lookups by id, title, category and hostname. The catalogs themselves
+    are memory-mapped Arrow tables opened on first use, and episode lookups go
+    through numpy arrays derived from them -- nothing is a Python object per
+    episode, which is what lets the same code serve ten million episodes.
 
-    On the first load, indexes are built from the Parquet files and
-    cached in Arrow IPC (feather) and pickle formats so that subsequent
-    loads take only a few seconds.
+    The first load writes these caches next to the catalogs (or under the user
+    cache directory when the dataset is read-only); later loads reuse them.
     """
 
     def __init__(self, data_dir: str,
@@ -97,6 +213,10 @@ class ParquetBackend:
         self._tree_cache: "OrderedDict[Any, Any]" = OrderedDict()
         # path -> open pq.ParquetFile handle; see _open_parquet.
         self._parquet_file_cache: "OrderedDict[str, Any]" = OrderedDict()
+        # podcast_id -> {episode_id: partition row}, evicted with the cache above.
+        self._episode_row_index: Dict[str, Dict[str, Any]] = {}
+        # (tree, podcast_id) -> {episode_id: row positions}; see _episode_rows_in.
+        self._turn_group_cache: "OrderedDict[Any, Any]" = OrderedDict()
 
         if not os.path.isdir(self._meta_dir):
             raise DatasetAccessError(
@@ -104,7 +224,21 @@ class ParquetBackend:
                 "Run scripts/convert_to_parquet.py first."
             )
 
-        # Lazy-loaded DataFrames (only materialized when search/stats are used)
+        # Where derived caches go: metadata/ when it is writable, otherwise a
+        # per-dataset directory under the user cache. None when neither works.
+        self._cache_dir = resolve_cache_dir(self._meta_dir)
+
+        # The catalogs as Arrow, memory-mapped from an IPC copy; see
+        # sporc/catalog_store.py. Opened on first use.
+        self._podcast_table = None
+        self._episode_catalog = None
+        # Boolean mask over episode rows for the current restriction, built on
+        # first use and dropped whenever the restriction changes.
+        self._restrict_mask = None
+        self._num_episodes_total: int = 0
+
+        # pandas copies of the catalogs, built only when something asks for a
+        # DataFrame. Nothing in the backend's own paths needs them any more.
         self._podcast_df = None
         self._episode_df = None
         # The full episode catalog converted to row dicts, cached because
@@ -133,10 +267,18 @@ class ParquetBackend:
         # search index. Set when the search database is opened.
         self._has_text_db = False
 
-        # Whether the on-disk caches have been checked against the Parquet
-        # files. The feather DataFrames are written alongside the index cache,
-        # so they may only be trusted once that cache has validated.
+        # Whether the pickled index cache has been checked against the
+        # catalogs it was built from.
         self._cache_validated = False
+
+        # Which optional layers (speakers, persons, words, ...) exist; see
+        # has_layer.
+        self._layers: Dict[str, bool] = {}
+        # tree -> Arrow schema of its parts (or None); see tree_schema.
+        self._tree_schemas: Dict[str, Any] = {}
+        # Optional person-layer tables and their key indexes; see persons.py.
+        self._person_tables: Dict[str, Any] = {}
+        self._person_indexes: Dict[Any, Any] = {}
 
         # Podcasts already reported as having no turns partition, so the
         # warning fires once per podcast rather than once per episode.
@@ -149,7 +291,8 @@ class ParquetBackend:
         # never pays for that tree's entries.
         self._shard_map = None
 
-        cache_idx = os.path.join(self._meta_dir, "_index_cache.pkl")
+        cache_idx = os.path.join(self._cache_dir or self._meta_dir,
+                                 "_index_cache.pkl")
         if self._load_cache(cache_idx):
             elapsed = time.time() - start
             logger.info(
@@ -239,63 +382,92 @@ class ParquetBackend:
         setattr(self, attr, self.read_catalog(name).to_pandas())
 
     # ------------------------------------------------------------------
+    # The catalogs as Arrow
+    # ------------------------------------------------------------------
+    @property
+    def podcast_table(self) -> pa.Table:
+        """The podcast catalog, memory-mapped. Row order matches ``_pid_to_idx``."""
+        if self._podcast_table is None:
+            path = self.metadata_path("podcasts")
+            self._podcast_table = mapped_table(path, self._cache_dir,
+                                               "podcast_catalog")
+        return self._podcast_table
+
+    @property
+    def episode_catalog(self) -> EpisodeCatalog:
+        """
+        The episode catalog and its lookup indexes, opened on first use.
+
+        Memory-mapped, so opening it costs the same at 1 million episodes as at
+        10 million; see :mod:`sporc.catalog_store`.
+        """
+        if self._episode_catalog is None:
+            ep_path = self.metadata_path("episodes")
+            table = mapped_table(ep_path, self._cache_dir, "episode_catalog")
+            pc_path = self.metadata_path("podcasts")
+            stamp = f"{file_signature(ep_path)}|{file_signature(pc_path)}"
+            self._episode_catalog = EpisodeCatalog(
+                table, list(self._pid_to_idx), self._cache_dir, stamp)
+        return self._episode_catalog
+
+    @property
+    def episode_table(self) -> pa.Table:
+        """The episode catalog as an Arrow table (memory-mapped)."""
+        return self.episode_catalog.table
+
+    # ------------------------------------------------------------------
     # Lazy DataFrame access
+    #
+    # Kept for callers that want pandas. The backend itself filters and looks
+    # up through the Arrow tables above, so these are never built unless asked
+    # for -- at ten million episodes the DataFrame is gigabytes.
     # ------------------------------------------------------------------
     def _ensure_podcast_df(self):
         """Materialize the podcast DataFrame on first access."""
         if self._podcast_df is not None:
             return
-        cache_path = os.path.join(self._meta_dir, "_podcast_df.arrow")
-        if self._cache_validated and os.path.exists(cache_path):
-            logger.info("Loading podcast DataFrame from feather cache")
-            self._podcast_df = feather.read_feather(cache_path)
-        else:
-            self._ensure_catalog_df("_podcast_df", "podcasts")
+        self._podcast_df = self.podcast_table.to_pandas()
 
     def _ensure_episode_df(self):
         """Materialize the episode DataFrame on first access."""
         if self._episode_df is not None:
             return
-        cache_path = os.path.join(self._meta_dir, "_episode_df.arrow")
-        if self._cache_validated and os.path.exists(cache_path):
-            logger.info("Loading episode DataFrame from feather cache")
-            self._episode_df = feather.read_feather(cache_path)
-        else:
-            self._ensure_catalog_df("_episode_df", "episodes")
+        self._episode_df = self.episode_table.to_pandas()
 
     # ------------------------------------------------------------------
     # Cache helpers
     # ------------------------------------------------------------------
     @staticmethod
+    def _indexed_files(meta_dir: str) -> List[str]:
+        return [n for n in _INDEXED_CATALOGS
+                if os.path.exists(os.path.join(meta_dir, n))]
+
+    @staticmethod
     def _stat_signature(meta_dir: str) -> str:
         """
-        Cheap size+mtime signature of the catalog Parquet files.
+        Cheap size+mtime signature of the catalogs the index cache comes from.
 
         Only meaningful on the machine that wrote it: ``snapshot_download``
         rewrites mtimes, so this is used purely to skip re-hashing files that
         this machine has already verified.
         """
         parts = []
-        for name in sorted(os.listdir(meta_dir)):
-            if name.endswith(".parquet"):
-                p = os.path.join(meta_dir, name)
-                st = os.stat(p)
-                parts.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
+        for name in ParquetBackend._indexed_files(meta_dir):
+            st = os.stat(os.path.join(meta_dir, name))
+            parts.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
         return hashlib.md5("|".join(parts).encode()).hexdigest()
 
     @staticmethod
     def _fingerprint(meta_dir: str) -> str:
         """
-        Content hash of the catalog Parquet files.
+        Content hash of the catalogs the index cache comes from.
 
         Content-based rather than mtime-based so that a cache built elsewhere
         (notably the one shipped with the dataset) still validates after a
         fresh download, which rewrites every mtime.
         """
         h = hashlib.sha256()
-        for name in sorted(os.listdir(meta_dir)):
-            if not name.endswith(".parquet"):
-                continue
+        for name in ParquetBackend._indexed_files(meta_dir):
             p = os.path.join(meta_dir, name)
             h.update(f"{name}:{os.path.getsize(p)}".encode())
             with open(p, "rb") as f:
@@ -322,7 +494,7 @@ class ParquetBackend:
         return True
 
     def _load_cache(self, cache_path: str) -> bool:
-        """Load pre-built lightweight indexes from pickle cache."""
+        """Load pre-built podcast-level indexes from the pickle cache."""
         if not os.path.exists(cache_path):
             return False
         try:
@@ -336,13 +508,12 @@ class ParquetBackend:
             logger.info("Loading indexes from cache %s", cache_path)
             self._pid_to_idx = cache["pid_to_idx"]
             self._title_lower_to_pid = cache["title_lower_to_pid"]
-            self._eid_to_idx = cache["eid_to_idx"]
-            self._pid_to_ep_idxs = cache["pid_to_ep_idxs"]
             self._category_to_pids = cache["category_to_pids"]
             self._hostname_to_pids = cache["hostname_to_pids"]
             self._manifest = cache["manifest"]
             self._num_podcasts = cache["num_podcasts"]
             self._num_episodes = cache["num_episodes"]
+            self._num_episodes_total = self._num_episodes
             self._cache_validated = True
             return True
         except Exception as e:
@@ -350,16 +521,13 @@ class ParquetBackend:
             return False
 
     def _save_cache(self, cache_path: str) -> None:
-        """Persist lightweight indexes to pickle, DataFrames to feather."""
-        # Save dict indexes (small, fast to pickle)
+        """Persist the podcast-level indexes to pickle."""
         cache = {
             "version": _CACHE_VERSION,
             "fingerprint": self._fingerprint(self._meta_dir),
             "stat_signature": self._stat_signature(self._meta_dir),
             "pid_to_idx": self._pid_to_idx,
             "title_lower_to_pid": self._title_lower_to_pid,
-            "eid_to_idx": self._eid_to_idx,
-            "pid_to_ep_idxs": self._pid_to_ep_idxs,
             "category_to_pids": self._category_to_pids,
             "hostname_to_pids": self._hostname_to_pids,
             "manifest": self._manifest,
@@ -370,75 +538,47 @@ class ParquetBackend:
             with open(cache_path, "wb") as f:
                 pickle.dump(cache, f, protocol=pickle.HIGHEST_PROTOCOL)
             logger.info("Saved index cache to %s", cache_path)
-        except Exception as e:
-            logger.warning("Failed to save index cache: %s", e)
-
-        # Save DataFrames as Arrow IPC (feather) for fast memory-mapped reads
-        try:
-            if self._podcast_df is not None:
-                pc_cache = os.path.join(self._meta_dir, "_podcast_df.arrow")
-                feather.write_feather(
-                    pa.Table.from_pandas(self._podcast_df), pc_cache,
-                    compression="lz4",
-                )
-            if self._episode_df is not None:
-                ec_cache = os.path.join(self._meta_dir, "_episode_df.arrow")
-                feather.write_feather(
-                    pa.Table.from_pandas(self._episode_df), ec_cache,
-                    compression="lz4",
-                )
-            logger.info("Saved DataFrame caches as feather")
             self._cache_validated = True
         except Exception as e:
-            logger.warning("Failed to save feather caches: %s", e)
+            logger.warning("Failed to save index cache: %s", e)
 
     # ------------------------------------------------------------------
     # Index building (first load)
     # ------------------------------------------------------------------
     def _build_indexes(self) -> None:
-        """Build all in-memory indexes from the Parquet catalog files."""
+        """
+        Build the podcast-level indexes from the catalog files.
+
+        Episode-level lookups are not built here. They come from the
+        memory-mapped episode catalog (:attr:`episode_catalog`) on first use,
+        so a session that never looks an episode up never pays for them, and
+        none of them is a Python object per episode.
+        """
         meta_dir = self._meta_dir
 
         # --- Podcast catalog ---
-        pc_path = os.path.join(meta_dir, "podcast_catalog.parquet")
-        logger.info("Loading podcast catalog from %s", pc_path)
-        pc_table = pq.read_table(pc_path)
-        self._podcast_df = pc_table.to_pandas()
-        self._num_podcasts = len(self._podcast_df)
-
-        # Build lookup indexes from pyarrow columns (much faster than iterrows)
-        pc_pids = pc_table.column("podcast_id").to_pylist()
-        pc_titles = pc_table.column("pod_title").to_pylist()
+        pc_table = self.podcast_table
+        self._num_podcasts = pc_table.num_rows
+        pc_pids = as_pylist(pc_table.column("podcast_id"))
+        pc_titles = as_pylist(pc_table.column("pod_title"))
         self._pid_to_idx: Dict[str, int] = {
             pid: i for i, pid in enumerate(pc_pids)
         }
         self._title_lower_to_pid: Dict[str, str] = {
-            title.lower(): pid for pid, title in zip(pc_pids, pc_titles)
+            (title or "").lower(): pid for pid, title in zip(pc_pids, pc_titles)
         }
 
-        # --- Episode catalog: read only the columns we need for indexing ---
+        # --- Episode count, from the footer: no rows are read ---
         ec_path = os.path.join(meta_dir, "episode_catalog.parquet")
-        logger.info("Loading episode catalog from %s", ec_path)
-        # Read full table for DataFrame, but build indexes from arrow columns
-        ec_table = pq.read_table(ec_path)
-        self._episode_df = ec_table.to_pandas()
-        self._num_episodes = len(self._episode_df)
-
-        ec_eids = ec_table.column("episode_id").to_pylist()
-        ec_pids = ec_table.column("podcast_id").to_pylist()
-        self._eid_to_idx: Dict[str, int] = {
-            eid: i for i, eid in enumerate(ec_eids)
-        }
-        self._pid_to_ep_idxs: Dict[str, List[int]] = {}
-        for i, pid in enumerate(ec_pids):
-            self._pid_to_ep_idxs.setdefault(pid, []).append(i)
+        self._num_episodes = pq.ParquetFile(ec_path).metadata.num_rows
+        self._num_episodes_total = self._num_episodes
 
         # --- Category index ---
         ci_path = os.path.join(meta_dir, "category_index.parquet")
         logger.info("Loading category index from %s", ci_path)
         ci_table = pq.read_table(ci_path)
-        ci_cats = ci_table.column("category").to_pylist()
-        ci_pids = ci_table.column("podcast_id").to_pylist()
+        ci_cats = as_pylist(ci_table.column("category"))
+        ci_pids = as_pylist(ci_table.column("podcast_id"))
         self._category_to_pids: Dict[str, set] = {}
         for cat, pid in zip(ci_cats, ci_pids):
             self._category_to_pids.setdefault(cat, set()).add(pid)
@@ -447,8 +587,8 @@ class ParquetBackend:
         hi_path = os.path.join(meta_dir, "hostname_index.parquet")
         logger.info("Loading hostname index from %s", hi_path)
         hi_table = pq.read_table(hi_path)
-        hi_hosts = hi_table.column("hostname").to_pylist()
-        hi_pids = hi_table.column("podcast_id").to_pylist()
+        hi_hosts = as_pylist(hi_table.column("hostname"))
+        hi_pids = as_pylist(hi_table.column("podcast_id"))
         self._hostname_to_pids: Dict[str, set] = {}
         for host, pid in zip(hi_hosts, hi_pids):
             self._hostname_to_pids.setdefault(host, set()).add(pid)
@@ -590,6 +730,70 @@ class ParquetBackend:
                 self._tree_cache.popitem(last=False)
         return table
 
+    def _episode_rows_in(self, tree: str, podcast_id: str, table
+                         ) -> Dict[str, np.ndarray]:
+        """
+        Row positions of each episode within one podcast's *tree* table.
+
+        Computed with one sort and cached alongside the row-group cache, so the
+        episodes of a podcast are each a ``take`` rather than a filter over all
+        of the podcast's rows.
+        """
+        key = (tree, podcast_id)
+        hit = self._turn_group_cache.get(key)
+        if hit is not None and hit[0] is table:
+            self._turn_group_cache.move_to_end(key)
+            return hit[1]
+        import pyarrow.compute as pc
+
+        enc = pc.dictionary_encode(table.column("episode_id")).combine_chunks()
+        codes = enc.indices.to_numpy(zero_copy_only=False)
+        names = enc.dictionary.to_pylist()
+        order = np.argsort(codes, kind="stable")
+        bounds = np.searchsorted(codes[order], np.arange(len(names) + 1))
+        groups = {name: order[bounds[i]:bounds[i + 1]]
+                  for i, name in enumerate(names)}
+        self._turn_group_cache[key] = (table, groups)
+        while len(self._turn_group_cache) > _TREE_CACHE_SIZE:
+            self._turn_group_cache.popitem(last=False)
+        return groups
+
+    def has_layer(self, name: str) -> bool:
+        """
+        Whether the dataset carries the optional layer *name*.
+
+        ``"speakers"``, ``"persons"``, ``"person_shows"``, ``"appearances"``
+        and ``"speaker_embeddings"`` are files under ``metadata/``; ``"words"``
+        is a tree. Answered from what is on disk and the shard map, never by
+        asking the Hub for a file SPoRC does not have, and remembered.
+        """
+        known = self._layers.get(name)
+        if known is None:
+            if name == "words":
+                try:
+                    known = bool(self.shard_map.podcast_ids("words"))
+                except Exception:  # no shard map: no trees at all
+                    known = False
+            else:
+                from . import schema
+                known = self._source.exists_locally(schema.catalog_file(name))
+            self._layers[name] = known
+        return known
+
+    def words_for_episode(self, podcast_id: str, episode_id: str):
+        """One episode's word timings as a DataFrame, or None without them."""
+        table = self._read_tree("words", podcast_id)
+        if table is None:
+            return None
+        rows = self._episode_rows_in("words", podcast_id, table).get(episode_id)
+        if rows is None:
+            rows = np.array([], dtype=np.int64)
+        df = table.take(pa.array(rows, type=pa.int64())).to_pandas()
+        keys = [k for k in ("start", "turn_count", "word_index")
+                if k in df.columns]
+        return df.sort_values(keys, kind="stable").reset_index(drop=True) \
+            if keys else df
+
     def has_turn_data(self, podcast_id: str) -> bool:
         """
         Whether the corpus contains turns for *podcast_id*.
@@ -618,7 +822,7 @@ class ParquetBackend:
             table = self._read_tree("turns_text", podcast_id,
                                     columns=["episode_id"])
             known = (frozenset() if table is None
-                     else frozenset(table.column("episode_id").to_pylist()))
+                     else frozenset(as_pylist(table.column("episode_id"))))
             self._turn_episode_ids[podcast_id] = known
         return known
 
@@ -673,6 +877,12 @@ class ParquetBackend:
         if respect_restrict and self._restrict is not None:
             out = [p for p in out if p in self._restrict]
         return out
+
+    def in_view(self, podcast_id: str) -> bool:
+        """Whether *podcast_id* is in the catalog and the current view."""
+        if podcast_id not in self._pid_to_idx:
+            return False
+        return self._restrict is None or podcast_id in self._restrict
 
     def tree_row_count(self, tree: str,
                        podcast_ids: Optional[Iterable[str]] = None) -> int:
@@ -730,10 +940,55 @@ class ParquetBackend:
                 return False
         return True
 
+    def tree_schema(self, tree: str) -> Optional[pa.Schema]:
+        """
+        The Arrow schema of *tree*'s part files, read from one local footer.
+
+        None when no part of the tree is on disk yet; nothing is downloaded to
+        answer this. Used to accept columns a dataset has beyond the ones the
+        registry in :mod:`sporc.schema` describes.
+        """
+        if tree in self._tree_schemas:
+            return self._tree_schemas[tree]
+        found = None
+        try:
+            smap = self.shard_map
+            for part in smap.parts(tree):
+                rel = smap.relpath(tree, part)
+                if self._source.exists_locally(rel):
+                    path = self._source.path(rel)
+                    found = self._open_parquet(path).schema_arrow
+                    break
+        except DatasetAccessError:
+            found = None
+        self._tree_schemas[tree] = found
+        return found
+
+    def available_columns(self, table: str) -> List[str]:
+        """
+        Columns *table* actually has in this dataset, where that can be known
+        without a download. Empty when it cannot.
+        """
+        from . import schema
+
+        canonical = schema.resolve_table(table)
+        spec = schema.TABLES[canonical]
+        if spec.kind == "tree":
+            found = self.tree_schema(spec.source)
+            return list(found.names) if found is not None else []
+        if canonical == "episodes":
+            return self.episode_table.column_names
+        if canonical == "podcasts":
+            return self.podcast_table.column_names
+        if not self._source.exists_locally(schema.catalog_file(canonical)):
+            return []
+        return pq.read_schema(self.metadata_path(canonical)).names
+
     def scan_tree(self, tree: str, *,
                   podcast_ids: Optional[Iterable[str]] = None,
                   columns: Optional[List[str]] = None,
-                  parts: Optional[List[str]] = None):
+                  parts: Optional[List[str]] = None,
+                  filter: Any = None):
         """
         Read many podcasts' rows from *tree* as one Arrow table.
 
@@ -749,6 +1004,8 @@ class ParquetBackend:
             columns: Project to these; None means all.
             parts: Read only these part files. Used by the chunked iterator;
                 the podcast filter still applies.
+            filter: A ``pyarrow.dataset`` expression to push into the scan as
+                well, such as one built by :func:`sporc.filters.to_expression`.
 
         Returns:
             An Arrow table, empty (with the right schema, if it could be
@@ -778,6 +1035,8 @@ class ParquetBackend:
         if tree in schema.TREE_HAS_PODCAST_ID and not self._covers_parts(
                 tree, wanted_parts, ids):
             filt = pads.field("podcast_id").isin(ids)
+        if filter is not None:
+            filt = filter if filt is None else (filt & filter)
 
         return dset.to_table(columns=columns, filter=filt)
 
@@ -800,19 +1059,33 @@ class ParquetBackend:
         rather than walking the full catalog -- which, on a lazy source, would
         download the corpus.
         """
-        # The cached record list reflects a particular view of the catalog, so
-        # changing the restriction invalidates it.
+        # The cached record list and mask reflect a particular view of the
+        # catalog, so changing the restriction invalidates them.
         self._episode_records_cache = None
+        self._restrict_mask = None
         if podcast_ids is None:
             self._restrict = None
             self._num_podcasts = len(self._pid_to_idx)
-            self._num_episodes = len(self._eid_to_idx)
+            self._num_episodes = self._num_episodes_total
             return
         restrict = frozenset(podcast_ids) & self._pid_to_idx.keys()
         self._restrict = restrict
         self._num_podcasts = len(restrict)
-        self._num_episodes = sum(
-            len(self._pid_to_ep_idxs.get(pid, ())) for pid in restrict)
+        counts = self.episode_catalog.episode_counts()
+        self._num_episodes = int(sum(
+            counts[self._pid_to_idx[pid]] for pid in restrict))
+
+    def _view_mask(self) -> Optional[np.ndarray]:
+        """
+        Mask over episode rows for the current restriction, or None if there
+        is none. Built once per restriction.
+        """
+        if self._restrict is None:
+            return None
+        if self._restrict_mask is None:
+            self._restrict_mask = self.episode_catalog.mask_for_podcasts(
+                self._pid_to_idx[p] for p in self._restrict)
+        return self._restrict_mask
 
     def get_all_podcast_ids(self) -> List[str]:
         """
@@ -855,15 +1128,39 @@ class ParquetBackend:
         if include_transcript:
             return self._read_podcast_episodes_partition(podcast_id)
 
-        ep_idxs = self._pid_to_ep_idxs.get(podcast_id, [])
-        return [self._episode_row_to_dict(i) for i in ep_idxs]
+        rows = self._catalog_rows_for_podcast(podcast_id)
+        if not len(rows):
+            return []
+        return self.episode_catalog.take(rows).to_pylist()
+
+    def _catalog_rows_for_podcast(self, podcast_id: str) -> np.ndarray:
+        """Episode-catalog rows of *podcast_id* (empty if unknown)."""
+        pidx = self._pid_to_idx.get(podcast_id)
+        if pidx is None:
+            return np.array([], dtype=np.int64)
+        return self.episode_catalog.rows_for_podcast(pidx)
 
     def get_episode_by_id(self, episode_id: str) -> Optional[Dict[str, Any]]:
-        """Lookup a single episode by episode_id (in-memory catalog)."""
-        idx = self._eid_to_idx.get(episode_id)
+        """Look up one episode by episode_id in the catalog."""
+        idx = self.episode_catalog.row_of(episode_id)
         if idx is None:
             return None
         return self._episode_row_to_dict(idx)
+
+    def podcast_ids_for_episodes(self, episode_ids: Iterable[str]) -> List[str]:
+        """
+        The podcasts the given episodes belong to, without duplicates.
+
+        Lets a read that names episodes touch only their podcasts' row groups
+        rather than every part in the view.
+        """
+        cat = self.episode_catalog
+        rows = cat.rows_of(list(dict.fromkeys(episode_ids)))
+        rows = rows[rows >= 0]
+        if not len(rows):
+            return []
+        codes = np.unique(np.asarray(cat.codes)[rows])
+        return [p for p in cat.podcast_ids_at_codes(codes) if p is not None]
 
     # ------------------------------------------------------------------
     # Turn lookups
@@ -901,18 +1198,25 @@ class ParquetBackend:
 
         import pyarrow.compute as pc
 
-        # Filter using pyarrow compute (avoids pandas conversion for non-matching rows)
-        mask = pc.equal(text_table.column("episode_id"), episode_id)
-        text_table = text_table.filter(mask)
-
-        if text_table.num_rows == 0:
+        # Take this episode's rows through a per-podcast grouping built once.
+        # Filtering the podcast's table on episode_id instead costs a pass over
+        # every turn in the podcast for every episode, which is quadratic in
+        # the podcast's size: a 2,000-episode show did four million string
+        # comparisons per episode.
+        rows = self._episode_rows_in("turns_text", podcast_id, text_table)\
+            .get(episode_id)
+        if rows is None or not len(rows):
             return []
+        text_table = text_table.take(pa.array(rows))
 
         if include_audio:
             audio_table = self._read_tree("acoustics", podcast_id)
             if audio_table is not None:
-                audio_mask = pc.equal(audio_table.column("episode_id"), episode_id)
-                audio_table = audio_table.filter(audio_mask)
+                audio_rows = self._episode_rows_in(
+                    "acoustics", podcast_id, audio_table).get(episode_id)
+                audio_table = audio_table.take(pa.array(
+                    audio_rows if audio_rows is not None else [],
+                    type=pa.int64()))
                 # Drop duplicate key columns before join, convert to pandas for merge
                 text_df = text_table.to_pandas()
                 audio_df = audio_table.to_pandas()
@@ -944,14 +1248,18 @@ class ParquetBackend:
 
     # ------------------------------------------------------------------
     # Search / filter
+    #
+    # Everything here works on boolean masks over the memory-mapped catalogs
+    # and converts to Python only the rows it returns. The DataFrame these used
+    # to filter cost several gigabytes at ten million episodes before the first
+    # query ran.
     # ------------------------------------------------------------------
-    def _restricted_episode_df(self):
-        """The episode catalog DataFrame, narrowed to an active restriction."""
-        self._ensure_episode_df()
-        df = self._episode_df
-        if self._restrict is not None:
-            df = df[df["podcast_id"].isin(self._restrict)]
-        return df
+    def _view_rows(self) -> np.ndarray:
+        """Episode-catalog rows in the current view, in catalog order."""
+        mask = self._view_mask()
+        if mask is None:
+            return np.arange(self.episode_catalog.num_rows, dtype=np.int64)
+        return np.flatnonzero(mask)
 
     def covers_whole_catalog(self, podcast_ids: Iterable[str]) -> bool:
         """Whether *podcast_ids* is every podcast in the catalog."""
@@ -959,30 +1267,61 @@ class ParquetBackend:
 
     def restricted_episode_frame(self, columns: Optional[List[str]] = None):
         """
-        The episode catalog for the current view, as a DataFrame **copy**.
+        The episode catalog for the current view, as a new DataFrame.
 
-        A copy rather than a view because callers add columns to it. Handing
-        back the backend's own cached catalog would let a notebook cell doing
-        ``df["day"] = ...`` change what every later ``search_episodes()`` sees,
-        and the resulting bug would depend on which cells had been run.
+        Always a fresh object: callers add columns to it, and nothing the
+        backend keeps is shared with it.
         """
-        df = self._restricted_episode_df()
-        if columns is not None:
-            df = df[list(columns)]
-        return df.copy()
+        return self.episode_view(columns=columns).to_pandas()
+
+    def episode_view(self, *, columns: Optional[List[str]] = None,
+                     **criteria) -> pa.Table:
+        """
+        Catalog rows in the current view that match *criteria*, as Arrow.
+
+        Takes the same criteria as :meth:`search_episodes`. The bulk route:
+        it never builds a Python object per row.
+        """
+        self._check_criteria(criteria, _EPISODE_CRITERIA, "episode_view()")
+        rows = np.flatnonzero(self._episode_mask(criteria))
+        return self.episode_catalog.take(rows, self._project(
+            columns, self.episode_table.column_names, "the episode catalog"))
+
+    def podcast_view(self, *, columns: Optional[List[str]] = None,
+                     **criteria) -> pa.Table:
+        """Podcast-catalog rows in the current view matching *criteria*."""
+        self._check_criteria(criteria, _PODCAST_CRITERIA, "podcast_view()")
+        rows = np.flatnonzero(self._podcast_mask(criteria))
+        table = self.podcast_table
+        cols = self._project(columns, table.column_names,
+                             "the podcast catalog")
+        if cols is not None:
+            table = table.select(cols)
+        return table.take(pa.array(rows, type=pa.int64()))
+
+    @staticmethod
+    def _project(columns: Optional[Iterable[str]], available: List[str],
+                 what: str) -> Optional[List[str]]:
+        if columns is None:
+            return None
+        cols = list(dict.fromkeys(columns))
+        filters.check_columns({c: None for c in cols}, available, what)
+        return cols
 
     def _all_episode_records(self) -> List[Dict[str, Any]]:
         """
         The whole (restricted) episode catalog as row dicts, converted once.
 
         Cached because the unfiltered fetch is the common repeated call and the
-        ``to_dict`` of the full catalog is the expensive part; the cache is
-        cleared whenever the restriction changes. See restrict_to_podcasts.
+        conversion is the expensive part; the cache is cleared whenever the
+        restriction changes. See restrict_to_podcasts. At millions of episodes
+        this list is itself the problem, which is why the dataset's own
+        iterators use :meth:`iter_episode_keys` instead.
         """
         cached = self._episode_records_cache
         if cached is not None:
             return cached
-        records = self._restricted_episode_df().to_dict(orient="records")
+        records = self.episode_catalog.take(self._view_rows()).to_pylist()
         self._episode_records_cache = records
         return records
 
@@ -999,165 +1338,321 @@ class ParquetBackend:
             return list(records)
         return random.sample(records, max_results)
 
+    @staticmethod
+    def _sample_rows(rows: np.ndarray, max_results: Optional[int],
+                     sampling_mode: str) -> np.ndarray:
+        """Apply a row cap to an array of catalog positions."""
+        if max_results is None or len(rows) <= max_results:
+            return rows
+        if sampling_mode == "first":
+            return rows[:max_results]
+        picks = random.sample(range(len(rows)), max_results)
+        return rows[np.asarray(picks, dtype=np.int64)]
+
+    @staticmethod
+    def _check_criteria(criteria: Dict[str, Any], allowed: frozenset,
+                        what: str) -> None:
+        unknown = set(criteria) - allowed
+        if not unknown:
+            return
+        msg = (f"{what} got unsupported criteria {sorted(unknown)}; "
+               f"supported: {sorted(allowed)}")
+        # The commonest wrong guess is a row cap, and naming only the
+        # filters would leave someone who passed limit= reading a list of
+        # keys none of which is the answer.
+        if unknown & {"limit", "n", "top_k", "count", "num_episodes"}:
+            msg += (". To cap the number of episodes returned, "
+                    "use max_episodes=")
+        else:
+            msg += (". Any catalog column can be filtered with "
+                    "where={column: value}")
+        raise TypeError(msg)
+
+    def iter_episode_keys(self, max_results: Optional[int] = None,
+                          sampling_mode: str = "first", **criteria):
+        """
+        Yield ``(podcast_id, episode_id)`` for matching episodes.
+
+        What the dataset's iterators walk. Only the two key columns are ever
+        converted to Python, a batch at a time, so iterating ten million
+        episodes does not first build ten million dicts.
+        """
+        self._check_criteria(criteria, _EPISODE_CRITERIA, "iter_episode_keys()")
+        rows = np.flatnonzero(self._episode_mask(criteria))
+        rows = self._sample_rows(rows, max_results, sampling_mode)
+        cat = self.episode_catalog
+        step = 50_000
+        for lo in range(0, len(rows), step):
+            part = rows[lo:lo + step]
+            # Podcast ids come from the codes array; only episode_id needs a
+            # take. to_numpy().tolist() is ~10x faster than to_pylist() here.
+            eids = cat.take(part, ["episode_id"]).column(0)
+            yield from zip(cat.podcast_ids_at(part),
+                           eids.to_numpy(zero_copy_only=False).tolist())
+
     def search_episodes(self, *, max_results: Optional[int] = None,
                         sampling_mode: str = "first",
+                        columns: Optional[List[str]] = None,
                         **criteria) -> List[Dict[str, Any]]:
         """
-        Filter the in-memory episode catalog by various criteria.
+        Filter the episode catalog.
 
-        Supported criteria keys:
+        Criteria:
             min_duration, max_duration, min_speakers, max_speakers,
-            host_name, guest_name, category, subcategory, language,
-            podcast_name, podcast_id,
-            min_overlap_prop_duration, max_overlap_prop_duration.
+            min_overlap_prop_duration, max_overlap_prop_duration: numeric bounds.
+            language: case-insensitive equality.
+            podcast_id, podcast_ids, episode_ids: restrict to these.
+            podcast_name: substring of the podcast title.
+            category, subcategory: substring of a category name.
+            host_name, guest_name: name lookups through the name indexes.
+            where: ``{column: filter}`` over any episode-catalog column; see
+                :mod:`sporc.filters` for the forms a filter can take.
+            podcast_where: the same, over podcast-catalog columns.
+            start_date, end_date: publication-date bounds, inclusive. A bare
+                date (``"2021-06-30"``) as ``end_date`` covers that whole day.
+            date_column: the column the date bounds read; ``episode_date`` by
+                default. Millisecond epochs, ISO strings, epoch seconds and
+                Arrow timestamps are all understood.
 
         Args:
-            max_results: Cap on the number of rows returned. Applied to the
-                DataFrame before it is turned into dicts, so a bounded call does
-                not materialize the whole catalog to hand back a handful of rows.
+            max_results: Cap on the number of rows returned, applied before any
+                row is converted to a dict.
             sampling_mode: ``"first"`` takes the head; anything else takes a
                 random sample of ``max_results`` rows.
+            columns: Return only these columns. Much cheaper on a wide catalog.
 
         Raises:
             TypeError: on a criterion that is not one of those. Unknown keys
                 used to be dropped, so a typo or an unsupported filter returned
                 the whole catalog -- a million episodes presented as a result
                 set rather than an error.
+            ValueError: when ``where`` names a column the catalog lacks.
         """
-        unknown = set(criteria) - _EPISODE_CRITERIA
-        if unknown:
-            msg = (f"search_episodes() got unsupported criteria "
-                   f"{sorted(unknown)}; supported: {sorted(_EPISODE_CRITERIA)}")
-            # The commonest wrong guess is a row cap, and naming only the
-            # filters would leave someone who passed limit= reading a list of
-            # thirteen keys none of which is the answer.
-            if unknown & {"limit", "n", "top_k", "count",
-                          "num_episodes"}:
-                msg += (". To cap the number of episodes returned, "
-                        "use max_episodes=")
-            raise TypeError(msg)
+        self._check_criteria(criteria, _EPISODE_CRITERIA, "search_episodes()")
+        cat = self.episode_catalog
+        cols = self._project(columns, cat.table.column_names,
+                             "the episode catalog")
 
-        # No filter is the hot path -- iterate_episodes()/get_all_episodes() take
-        # it every call. Serve it from the converted-once record cache, but only
-        # build that cache when the whole list is actually needed: a bounded
-        # "first" request slices the DataFrame instead, so a fresh dataset does
-        # not convert 1.1M rows to return ten.
-        if not criteria:
+        # No filter is the hot path -- iterate_episodes()/get_all_episodes()
+        # used to take it every call. Serve it from the converted-once record
+        # cache, but only build that cache when the whole list is actually
+        # needed: a bounded "first" request takes the head instead, so a fresh
+        # dataset does not convert every row to return ten.
+        if not criteria and cols is None:
             cached = self._episode_records_cache
             if cached is not None:
                 return self._sample_records(cached, max_results, sampling_mode)
             if sampling_mode == "first" and max_results is not None:
-                df = self._restricted_episode_df().head(max_results)
-                return df.to_dict(orient="records")
+                rows = self._view_rows()[:max_results]
+                return cat.take(rows).to_pylist()
             return self._sample_records(
                 self._all_episode_records(), max_results, sampling_mode)
 
-        self._ensure_episode_df()
-        df = self._episode_df
+        rows = np.flatnonzero(self._episode_mask(criteria))
+        rows = self._sample_rows(rows, max_results, sampling_mode)
+        return cat.take(rows, cols).to_pylist()
+
+    # -- masks ---------------------------------------------------------------
+
+    def _pids_matching_category(self, text: str) -> set:
+        key = text.lower()
+        out: set = set()
+        for c, pids in self._category_to_pids.items():
+            if key in c.lower():
+                out.update(pids)
+        return out
+
+    def _pids_matching_title(self, text: str) -> List[str]:
+        key = text.lower()
+        return [pid for title, pid in self._title_lower_to_pid.items()
+                if key in title]
+
+    def _podcast_rows(self, pids: Iterable[str]) -> List[int]:
+        known = self._pid_to_idx
+        return [known[p] for p in pids if p in known]
+
+    def _episode_mask(self, criteria: Dict[str, Any]) -> np.ndarray:
+        """Boolean mask over the episode catalog for *criteria* and the view."""
+        cat = self.episode_catalog
+        table = cat.table
+        n = cat.num_rows
+        mask = np.ones(n, dtype=bool)
+        view = self._view_mask()
+        if view is not None:
+            mask &= view
+
+        def col(name, spec):
+            return filters.column_mask(table.column(name), spec)
 
         if "min_duration" in criteria:
-            df = df[df["duration_seconds"] >= criteria["min_duration"]]
+            mask &= col("duration_seconds", {"ge": criteria["min_duration"]})
         if "max_duration" in criteria:
-            df = df[df["duration_seconds"] <= criteria["max_duration"]]
+            mask &= col("duration_seconds", {"le": criteria["max_duration"]})
         if "min_speakers" in criteria:
-            df = df[df["num_main_speakers"] >= criteria["min_speakers"]]
+            mask &= col("num_main_speakers", {"ge": criteria["min_speakers"]})
         if "max_speakers" in criteria:
-            df = df[df["num_main_speakers"] <= criteria["max_speakers"]]
-        if "language" in criteria:
-            lang = criteria["language"].lower()
-            df = df[df["language"].str.lower() == lang]
-        if "podcast_id" in criteria:
-            df = df[df["podcast_id"] == criteria["podcast_id"]]
-        if "podcast_name" in criteria:
-            pname = criteria["podcast_name"].lower()
-            matching_pids = [
-                pid
-                for title_lower, pid in self._title_lower_to_pid.items()
-                if pname in title_lower
-            ]
-            df = df[df["podcast_id"].isin(matching_pids)]
-        if "category" in criteria:
-            cat = criteria["category"].lower()
-            # Use pre-built index for fast category lookup
-            matching_pids = set()
-            for c, pids in self._category_to_pids.items():
-                if cat in c.lower():
-                    matching_pids.update(pids)
-            if matching_pids:
-                df = df[df["podcast_id"].isin(matching_pids)]
-            else:
-                df = df.iloc[0:0]
-        if "subcategory" in criteria:
-            subcat = criteria["subcategory"].lower()
-            matching_pids = set()
-            for c, pids in self._category_to_pids.items():
-                if subcat in c.lower():
-                    matching_pids.update(pids)
-            if matching_pids:
-                df = df[df["podcast_id"].isin(matching_pids)]
-            else:
-                df = df.iloc[0:0]
-        if "host_name" in criteria:
-            df = self._filter_episodes_by_host_name(df, criteria["host_name"])
-        if "guest_name" in criteria:
-            df = self._filter_episodes_by_guest_name(df, criteria["guest_name"])
+            mask &= col("num_main_speakers", {"le": criteria["max_speakers"]})
         if "min_overlap_prop_duration" in criteria:
-            df = df[df["overlap_prop_duration"] >= criteria["min_overlap_prop_duration"]]
+            mask &= col("overlap_prop_duration",
+                        {"ge": criteria["min_overlap_prop_duration"]})
         if "max_overlap_prop_duration" in criteria:
-            df = df[df["overlap_prop_duration"] <= criteria["max_overlap_prop_duration"]]
+            mask &= col("overlap_prop_duration",
+                        {"le": criteria["max_overlap_prop_duration"]})
+        if "language" in criteria:
+            import pyarrow.compute as pc
+            lowered = pc.utf8_lower(table.column("language"))
+            mask &= filters.column_mask(lowered,
+                                        str(criteria["language"]).lower())
 
-        # Keep every result inside a pinned subset, so iterating the dataset
-        # never wanders out of the slice on disk. See restrict_to_podcasts.
-        if self._restrict is not None:
-            df = df[df["podcast_id"].isin(self._restrict)]
+        podcast_sets = []
+        if "podcast_id" in criteria:
+            podcast_sets.append({criteria["podcast_id"]})
+        if criteria.get("podcast_ids") is not None:
+            podcast_sets.append(set(criteria["podcast_ids"]))
+        if "podcast_name" in criteria:
+            podcast_sets.append(set(self._pids_matching_title(
+                criteria["podcast_name"])))
+        if "category" in criteria:
+            podcast_sets.append(self._pids_matching_category(
+                criteria["category"]))
+        if "subcategory" in criteria:
+            podcast_sets.append(self._pids_matching_category(
+                criteria["subcategory"]))
+        if criteria.get("podcast_where"):
+            prow = np.flatnonzero(filters.table_mask(
+                self.podcast_table, criteria["podcast_where"],
+                "the podcast catalog (podcast_where=)"))
+            podcast_sets.append({self._podcast_id_at(i) for i in prow})
+        for pids in podcast_sets:
+            mask &= cat.mask_for_podcasts(self._podcast_rows(pids))
 
-        # Bound before converting: a category match can be tens of thousands of
-        # rows, and "first" only needs the head. "random" must see the whole
-        # match set to sample from, so it slices with DataFrame.sample.
-        if max_results is not None and len(df) > max_results:
-            if sampling_mode == "first":
-                df = df.head(max_results)
+        if criteria.get("episode_ids") is not None:
+            rows = cat.rows_of(list(criteria["episode_ids"]))
+            keep = np.zeros(n, dtype=bool)
+            keep[rows[rows >= 0]] = True
+            mask &= keep
+        if "host_name" in criteria:
+            mask &= self._name_mask("host", criteria["host_name"])
+        if "guest_name" in criteria:
+            mask &= self._name_mask("guest", criteria["guest_name"])
+
+        if criteria.get("where"):
+            mask &= filters.table_mask(table, criteria["where"],
+                                       "the episode catalog")
+
+        start, end = criteria.get("start_date"), criteria.get("end_date")
+        if start is not None or end is not None:
+            date_col = criteria.get("date_column") or "episode_date"
+            filters.check_columns({date_col: None}, table.column_names,
+                                  "the episode catalog (date_column=)")
+            ms = cat.date_ms(date_col)
+            with np.errstate(invalid="ignore"):
+                if start is not None:
+                    mask &= ms >= _to_epoch_ms(start)
+                if end is not None:
+                    bound, inclusive = _end_bound_ms(end)
+                    mask &= (ms <= bound) if inclusive else (ms < bound)
+        return mask
+
+    def _podcast_id_at(self, idx: int) -> str:
+        ids = getattr(self, "_podcast_id_list", None)
+        if ids is None or len(ids) != len(self._pid_to_idx):
+            ids = self._podcast_id_list = list(self._pid_to_idx)
+        return ids[idx]
+
+    def _name_mask(self, role: str, name: str) -> np.ndarray:
+        """Episodes whose predicted *role* names include *name* (substring)."""
+        cat = self.episode_catalog
+        column = f"{role}_predicted_names"
+        try:
+            if role == "host":
+                self._ensure_host_episode_index()
+                ids = self._index_episode_ids(self._host_episode_index_df, name)
             else:
-                df = df.sample(n=max_results)
-
-        return df.to_dict(orient="records")
-
-    def _filter_episodes_by_host_name(self, df, host_name):
-        """
-        Keep the episodes in *df* whose predicted host names include *host_name*.
-
-        Answered through ``host_episode_index.parquet``, which is built from the
-        same ``host_predicted_names`` this used to scan row by row: matching a
-        substring against the index's ~535k name rows and taking the episode ids
-        replaces a Python loop over every one of the ~1.1M episodes' name lists.
-        Falls back to the row scan when the index is absent (older dataset).
-        """
-        try:
-            self._ensure_host_episode_index()
+                self._ensure_speaker_index()
+                ids = self._index_episode_ids(
+                    self._speaker_index_df, name, role="guest")
         except IndexNotBuiltError:
-            return self._filter_episodes_by_name_scan(
-                df, "host_predicted_names", host_name)
-        ids = self._index_episode_ids(self._host_episode_index_df, host_name)
-        return df[df["episode_id"].isin(ids)]
+            return self._filter_episodes_by_name_scan(column, name)
+        rows = cat.rows_of(list(ids))
+        keep = np.zeros(cat.num_rows, dtype=bool)
+        keep[rows[rows >= 0]] = True
+        return keep
 
-    def _filter_episodes_by_guest_name(self, df, guest_name):
+    def _filter_episodes_by_name_scan(self, column: str, name: str
+                                      ) -> np.ndarray:
         """
-        Keep the episodes in *df* whose predicted guest names include *guest_name*.
+        Substring match over a predicted-names list column, for datasets that
+        predate the name indexes. A vectorised scan of the list column; the
+        indexes are still much faster, which is why this is only the fallback.
+        """
+        cat = self.episode_catalog
+        if column not in cat.table.column_names:
+            return np.zeros(cat.num_rows, dtype=bool)
+        return filters.column_mask(cat.table.column(column),
+                                   {"contains": name})
 
-        Uses the ``guest`` rows of ``speaker_name_index.parquet`` -- the same
-        ``guest_predicted_names`` the row scan read -- so the result set is
-        unchanged and the mention artefact documented on
-        :meth:`search_by_speaker_name` applies here too. Falls back to the row
-        scan when the index is absent.
+    def _podcast_mask(self, criteria: Dict[str, Any]) -> np.ndarray:
+        """Boolean mask over the podcast catalog for *criteria* and the view."""
+        table = self.podcast_table
+        n = table.num_rows
+        mask = np.ones(n, dtype=bool)
+
+        def keep_only(pids):
+            keep = np.zeros(n, dtype=bool)
+            idx = self._podcast_rows(pids)
+            if idx:
+                keep[np.asarray(idx, dtype=np.int64)] = True
+            return keep
+
+        if self._restrict is not None:
+            mask &= keep_only(self._restrict)
+        if criteria.get("podcast_ids") is not None:
+            mask &= keep_only(criteria["podcast_ids"])
+        if "podcast_name" in criteria:
+            mask &= keep_only(self._pids_matching_title(
+                criteria["podcast_name"]))
+        if "category" in criteria:
+            mask &= keep_only(self._pids_matching_category(
+                criteria["category"]))
+        if "subcategory" in criteria:
+            mask &= keep_only(self._pids_matching_category(
+                criteria["subcategory"]))
+        if "host_name" in criteria:
+            mask &= keep_only(self.get_podcasts_by_host(criteria["host_name"]))
+        if "guest_name" in criteria:
+            mask &= keep_only(self.get_podcasts_by_guest(
+                criteria["guest_name"]))
+        if "language" in criteria:
+            import pyarrow.compute as pc
+            lowered = pc.utf8_lower(table.column("language"))
+            mask &= filters.column_mask(lowered,
+                                        str(criteria["language"]).lower())
+        if criteria.get("where"):
+            mask &= filters.table_mask(table, criteria["where"],
+                                       "the podcast catalog")
+        return mask
+
+    def search_podcasts(self, *, max_results: Optional[int] = None,
+                        sampling_mode: str = "first",
+                        columns: Optional[List[str]] = None,
+                        **criteria) -> List[Dict[str, Any]]:
         """
-        try:
-            self._ensure_speaker_index()
-        except IndexNotBuiltError:
-            return self._filter_episodes_by_name_scan(
-                df, "guest_predicted_names", guest_name)
-        ids = self._index_episode_ids(
-            self._speaker_index_df, guest_name, role="guest")
-        return df[df["episode_id"].isin(ids)]
+        Filter the podcast catalog; returns row dicts.
+
+        Criteria: ``where`` (any podcast-catalog column), ``category``,
+        ``subcategory``, ``host_name``, ``guest_name``, ``podcast_name``,
+        ``language``, ``podcast_ids``. Honours an active restriction.
+        """
+        self._check_criteria(criteria, _PODCAST_CRITERIA, "search_podcasts()")
+        table = self.podcast_table
+        cols = self._project(columns, table.column_names,
+                             "the podcast catalog")
+        rows = np.flatnonzero(self._podcast_mask(criteria))
+        rows = self._sample_rows(rows, max_results, sampling_mode)
+        if cols is not None:
+            table = table.select(cols)
+        return table.take(pa.array(rows, type=pa.int64())).to_pylist()
 
     @staticmethod
     def _index_episode_ids(index_df, name, *, role=None):
@@ -1169,74 +1664,67 @@ class ParquetBackend:
             mask = mask & (index_df["role"] == role)
         return set(index_df.loc[mask, "episode_id"])
 
-    @staticmethod
-    def _filter_episodes_by_name_scan(df, column, name):
-        """
-        Row-by-row substring match over a predicted-names list column.
-
-        The cells are lists of names in the Parquet file, but ``to_pandas()``
-        hands them back as numpy arrays, so this accepts any non-string
-        iterable rather than only ``list`` -- testing for ``list`` alone matched
-        nothing and made the host_name/guest_name filters silently empty.
-        """
-        key = name.lower()
-
-        def _matches(names):
-            if names is None or isinstance(names, str):
-                return False
-            try:
-                return any(key in str(n).lower() for n in names)
-            except TypeError:
-                return False
-
-        return df[df[column].map(_matches).to_numpy(dtype=bool)]
-
     # ------------------------------------------------------------------
     # Statistics
     # ------------------------------------------------------------------
     def get_statistics(self) -> Dict[str, Any]:
-        """Compute dataset statistics from the in-memory catalogs."""
-        self._ensure_podcast_df()
-        self._ensure_episode_df()
-        pc = self._podcast_df
-        ec = self._episode_df
+        """Compute dataset statistics from the catalogs, in Arrow."""
+        import pyarrow.compute as pc
 
-        # A pinned dataset reports on its slice, so its stats match its counts.
-        if self._restrict is not None:
-            pc = pc[pc["podcast_id"].isin(self._restrict)]
-            ec = ec[ec["podcast_id"].isin(self._restrict)]
+        cat = self.episode_catalog
+        # Only the columns counted here, and only those this catalog has: a
+        # derived corpus may lack language or the category columns.
+        wanted = (["duration_seconds", "language", "num_main_speakers"]
+                  + [f"category{i}" for i in range(1, 11)])
+        ec = cat.table.select([c for c in wanted
+                               if c in cat.table.column_names])
+        view = self._view_mask()
+        if view is not None:
+            ec = ec.filter(pa.array(view))
+        total_podcasts = (self.num_podcasts if self._restrict is not None
+                          else self.podcast_table.num_rows)
+        total_episodes = ec.num_rows
 
-        total_podcasts = len(pc)
-        total_episodes = len(ec)
-        total_duration_hours = ec["duration_seconds"].sum() / 3600.0
-        avg_duration_minutes = (
-            ec["duration_seconds"].mean() / 60.0 if total_episodes else 0.0
-        )
+        if "duration_seconds" in ec.column_names:
+            dur = ec.column("duration_seconds")
+            total = pc.sum(dur).as_py() or 0.0
+            mean = pc.mean(dur).as_py() if total_episodes else 0.0
+        else:
+            total, mean = 0.0, 0.0
 
-        # Category distribution
-        cat_cols = [f"category{i}" for i in range(1, 11)]
+        def counts(column) -> Dict[Any, int]:
+            out: Dict[Any, int] = {}
+            for item in pc.value_counts(column).to_pylist():
+                if item["values"] is not None:
+                    out[item["values"]] = item["counts"]
+            return out
+
         category_counts: Dict[str, int] = {}
-        for col in cat_cols:
-            if col in ec.columns:
-                for val in ec[col].dropna():
-                    v = str(val).strip()
-                    if v:
-                        category_counts[v] = category_counts.get(v, 0) + 1
+        for i in range(1, 11):
+            name = f"category{i}"
+            if name not in ec.column_names:
+                continue
+            for val, n in counts(ec.column(name)).items():
+                v = str(val).strip()
+                if v:
+                    category_counts[v] = category_counts.get(v, 0) + n
 
-        # Language distribution
-        language_counts = ec["language"].value_counts().to_dict()
-
-        # Speaker distribution
-        speaker_counts = ec["num_main_speakers"].value_counts().to_dict()
+        language_counts = (counts(ec.column("language"))
+                           if "language" in ec.column_names else {})
+        speaker_counts = (counts(ec.column("num_main_speakers"))
+                          if "num_main_speakers" in ec.column_names else {})
 
         return {
             "total_podcasts": total_podcasts,
             "total_episodes": total_episodes,
-            "total_duration_hours": float(total_duration_hours),
-            "avg_episode_duration_minutes": float(avg_duration_minutes),
+            "total_duration_hours": float(total) / 3600.0,
+            "avg_episode_duration_minutes": float(mean or 0.0) / 60.0,
             "category_distribution": category_counts,
-            "language_distribution": {str(k): int(v) for k, v in language_counts.items()},
-            "speaker_distribution": {int(k): int(v) for k, v in speaker_counts.items()},
+            "language_distribution": {str(k): int(v)
+                                      for k, v in language_counts.items()},
+            "speaker_distribution": {int(k): int(v)
+                                     for k, v in speaker_counts.items()
+                                     if k is not None},
         }
 
     # ------------------------------------------------------------------
@@ -1279,26 +1767,23 @@ class ParquetBackend:
         """
         pinfo = self.get_podcast_by_id(podcast_id)
         podcast = Podcast(
-            title=pinfo["pod_title"],
-            description=pinfo.get("pod_description", ""),
-            rss_url=pinfo["rss_url"],
-            language=pinfo.get("language", "en"),
-            explicit=bool(pinfo.get("explicit", 0)),
-            image_url=pinfo.get("image_url"),
-            itunes_author=pinfo.get("itunes_author"),
-            _podcast_id=str(pinfo.get("podcast_id") or "") or None,
+            title=_text(pinfo.get("pod_title")) or f"Untitled Podcast ({podcast_id})",
+            description=_text(pinfo.get("pod_description")),
+            rss_url=_text(pinfo.get("rss_url")) or "unknown",
+            language=_text(pinfo.get("language"), "en"),
+            explicit=bool(_number(pinfo.get("explicit"), 0)),
+            image_url=_text(pinfo.get("image_url")) or None,
+            itunes_author=_text(pinfo.get("itunes_author")) or None,
+            extra=_extra(pinfo, _known_podcast_columns()),
+            _podcast_id=_text(pinfo.get("podcast_id")) or None,
         )
 
-        ep_rows = self._read_podcast_episodes_partition(podcast_id)
-        for erow in ep_rows:
+        for erow in self._read_podcast_episodes_partition(podcast_id):
             episode = self._episode_dict_to_object(erow, pinfo)
             if include_turns:
                 self._load_turns_into_episode(episode, podcast_id, erow["episode_id"])
             else:
-                # Set up lazy turn loader
-                pid = podcast_id
-                eid = erow["episode_id"]
-                episode._turn_loader = lambda e=episode, p=pid, ei=eid: self._load_turns_into_episode(e, p, ei)
+                self._attach_turn_loader(episode, podcast_id, erow["episode_id"])
             podcast.episodes.append(episode)
 
         return podcast
@@ -1310,42 +1795,49 @@ class ParquetBackend:
         include_turns: bool = False,
     ) -> Episode:
         """Construct a single ``Episode`` object."""
-        ep_rows = self._read_podcast_episodes_partition(podcast_id)
-        for erow in ep_rows:
-            if erow.get("episode_id") == episode_id:
-                pinfo = self.get_podcast_by_id(podcast_id)
-                episode = self._episode_dict_to_object(erow, pinfo)
-                if include_turns:
-                    self._load_turns_into_episode(episode, podcast_id, episode_id)
-                else:
-                    pid = podcast_id
-                    eid = episode_id
-                    episode._turn_loader = lambda e=episode, p=pid, ei=eid: self._load_turns_into_episode(e, p, ei)
-                return episode
-        raise NotFoundError(f"Episode '{episode_id}' not found in podcast '{podcast_id}'")
+        self._read_podcast_episodes_partition(podcast_id)
+        erow = self._episode_row_index.get(podcast_id, {}).get(episode_id)
+        if erow is None:
+            raise NotFoundError(
+                f"Episode '{episode_id}' not found in podcast '{podcast_id}'")
+        pinfo = self.get_podcast_by_id(podcast_id)
+        episode = self._episode_dict_to_object(erow, pinfo)
+        if include_turns:
+            self._load_turns_into_episode(episode, podcast_id, episode_id)
+        else:
+            self._attach_turn_loader(episode, podcast_id, episode_id)
+        return episode
+
+    def _attach_turn_loader(self, episode: Episode, podcast_id: str,
+                            episode_id: str) -> None:
+        episode._turn_loader = (
+            lambda e=episode, p=podcast_id, ei=episode_id:
+            self._load_turns_into_episode(e, p, ei))
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
     def _podcast_row_to_dict(self, idx: int) -> Dict[str, Any]:
-        self._ensure_podcast_df()
-        row = self._podcast_df.iloc[idx]
-        return row.to_dict()
+        return self.podcast_table.slice(int(idx), 1).to_pylist()[0]
 
     def _episode_row_to_dict(self, idx: int) -> Dict[str, Any]:
-        self._ensure_episode_df()
-        row = self._episode_df.iloc[idx]
-        return row.to_dict()
+        return self.episode_catalog.row(idx)
 
     def _read_podcast_episodes_partition(self, podcast_id: str) -> List[Dict[str, Any]]:
         """
         Read the per-podcast episode partition file (includes transcripts).
 
-        Cached, because the natural access pattern hammers it: every
-        ``build_episode_object`` call re-reads the whole partition -- transcripts
-        and all -- to find one episode, so iterating a podcast's N episodes
-        parsed the same file N times. Iteration is podcast-ordered, so even a
-        small cache turns that back into one read per podcast.
+        Cached, because the natural access pattern hammers it: building each of
+        a podcast's episodes needs the same partition, so iterating a podcast's
+        N episodes would otherwise parse it N times. Iteration is
+        podcast-ordered, so even a small cache turns that back into one read
+        per podcast. An id-to-row map is cached with it, so finding one episode
+        is a dict lookup rather than a scan of the podcast's rows.
+
+        Catalog columns the episodes tree does not carry are merged into each
+        row. In SPoRC there are none, so this costs nothing there; in a derived
+        corpus that keeps its labels in the catalog, it is how they reach
+        ``Episode.extra``.
         """
         cached = self._episode_partition_cache.get(podcast_id)
         if cached is not None:
@@ -1353,16 +1845,28 @@ class ParquetBackend:
             return cached
 
         table = self._read_tree("episodes", podcast_id)
-        if table is None:
-            rows: List[Dict[str, Any]] = []
-        else:
-            rows = table.to_pandas().to_dict(orient="records")
+        rows: List[Dict[str, Any]] = [] if table is None else table.to_pylist()
+
+        if rows:
+            have = set(table.column_names)
+            missing = [c for c in self.episode_table.column_names
+                       if c not in have and c not in _known_episode_columns()]
+            if missing:
+                cat_rows = self.episode_catalog.take(
+                    self._catalog_rows_for_podcast(podcast_id),
+                    ["episode_id"] + missing).to_pylist()
+                by_id = {r.pop("episode_id"): r for r in cat_rows}
+                for row in rows:
+                    row.update(by_id.get(row.get("episode_id"), {}))
 
         self._episode_partition_cache[podcast_id] = rows
+        self._episode_row_index[podcast_id] = {r.get("episode_id"): r
+                                               for r in rows}
         # Partitions carry full transcripts, so this is bounded by podcast count
         # rather than left to grow over a whole-corpus pass.
         while len(self._episode_partition_cache) > _EPISODE_PARTITION_CACHE_SIZE:
-            self._episode_partition_cache.popitem(last=False)
+            evicted, _ = self._episode_partition_cache.popitem(last=False)
+            self._episode_row_index.pop(evicted, None)
         return rows
 
     def _episode_dict_to_object(
@@ -1387,56 +1891,61 @@ class ParquetBackend:
                     return {}
             return {}
 
-        title = str(erow.get("ep_title", "")).strip()
+        title = _text(erow.get("ep_title")).strip()
         if not title:
-            title = f"Untitled Episode ({erow.get('mp3_url', 'unknown')})"
-        mp3_url = str(erow.get("mp3_url", "")).strip()
+            title = f"Untitled Episode ({_text(erow.get('mp3_url'), 'unknown')})"
+        mp3_url = _text(erow.get("mp3_url")).strip()
         if not mp3_url:
             mp3_url = "unknown"
 
-        pid = str(erow.get("podcast_id") or pinfo.get("podcast_id", ""))
-        eid = str(erow.get("episode_id", ""))
+        pid = _text(erow.get("podcast_id")) or _text(pinfo.get("podcast_id"))
+        eid = _text(erow.get("episode_id"))
 
-        return Episode(
+        def cat(i):
+            return _text(erow.get(f"category{i}")) or None
+
+        episode = Episode(
             title=title,
-            description=str(erow.get("ep_description", "")),
+            description=_text(erow.get("ep_description")),
             mp3_url=mp3_url,
-            duration_seconds=float(erow.get("duration_seconds", 0)),
-            transcript=str(erow.get("transcript", "")),
-            podcast_title=str(pinfo.get("pod_title", "")),
-            podcast_description=str(pinfo.get("pod_description", "")),
-            rss_url=str(pinfo.get("rss_url", "")),
-            category1=str(erow.get("category1", "")) or None,
-            category2=str(erow.get("category2", "")) or None,
-            category3=str(erow.get("category3", "")) or None,
-            category4=str(erow.get("category4", "")) or None,
-            category5=str(erow.get("category5", "")) or None,
-            category6=str(erow.get("category6", "")) or None,
-            category7=str(erow.get("category7", "")) or None,
-            category8=str(erow.get("category8", "")) or None,
-            category9=str(erow.get("category9", "")) or None,
-            category10=str(erow.get("category10", "")) or None,
+            duration_seconds=max(0.0, _number(erow.get("duration_seconds"), 0.0)),
+            transcript=_text(erow.get("transcript")),
+            podcast_title=_text(pinfo.get("pod_title")),
+            podcast_description=_text(pinfo.get("pod_description")),
+            rss_url=_text(pinfo.get("rss_url")),
+            category1=cat(1), category2=cat(2), category3=cat(3),
+            category4=cat(4), category5=cat(5), category6=cat(6),
+            category7=cat(7), category8=cat(8), category9=cat(9),
+            category10=cat(10),
             host_predicted_names=_to_list(erow.get("host_predicted_names")),
             guest_predicted_names=_to_list(erow.get("guest_predicted_names")),
             neither_predicted_names=_to_list(erow.get("neither_predicted_names")),
             main_ep_speakers=_to_list(erow.get("main_ep_speakers")),
             host_speaker_labels=_to_dict(erow.get("host_speaker_labels")),
             guest_speaker_labels=_to_dict(erow.get("guest_speaker_labels")),
-            overlap_prop_duration=float(erow.get("overlap_prop_duration", 0)),
-            overlap_prop_turn_count=float(erow.get("overlap_prop_turn_count", 0)),
-            avg_turn_duration=float(erow.get("avg_turn_duration", 0)),
-            total_speaker_labels=int(float(erow.get("total_sp_labels", 0))),
-            language=str(erow.get("language", "en")),
-            explicit=bool(erow.get("explicit", 0)),
-            image_url=str(erow.get("image_url", "")) or None,
-            episode_date_localized=str(erow.get("episode_date_localized", "")) or None,
-            oldest_episode_date=str(erow.get("oldest_episode_date", "")) or None,
-            last_update=str(erow.get("last_update", "")) or None,
-            created_on=str(erow.get("created_on", "")) or None,
+            overlap_prop_duration=_number(erow.get("overlap_prop_duration"), 0.0),
+            overlap_prop_turn_count=_number(erow.get("overlap_prop_turn_count"), 0.0),
+            avg_turn_duration=_number(erow.get("avg_turn_duration"), 0.0),
+            total_speaker_labels=int(_number(erow.get("total_sp_labels"), 0)),
+            language=_text(erow.get("language"), "en"),
+            explicit=bool(_number(erow.get("explicit"), 0)),
+            image_url=_text(erow.get("image_url")) or None,
+            episode_date_localized=_text(erow.get("episode_date_localized")) or None,
+            oldest_episode_date=_text(erow.get("oldest_episode_date")) or None,
+            last_update=_text(erow.get("last_update")) or None,
+            created_on=_text(erow.get("created_on")) or None,
+            extra=_extra(erow, _known_episode_columns()),
             _episode_id=eid or None,
             _podcast_id=pid or None,
             _turn_data_check=lambda p=pid, e=eid: self.episode_has_turn_data(p, e),
         )
+        if self.has_layer("speakers"):
+            episode._speaker_loader = (
+                lambda e=eid: self.speakers_for_episode(e))
+        if self.has_layer("words"):
+            episode._words_loader = (
+                lambda p=pid, e=eid: self.words_for_episode(p, e))
+        return episode
 
     def _load_turns_into_episode(
         self, episode: Episode, podcast_id: str, episode_id: str
@@ -1455,8 +1964,13 @@ class ParquetBackend:
             podcast_id, episode_id, include_audio=self.load_audio_features
         )
 
+        known = _known_turn_columns()
+        extra_cols: Optional[List[str]] = None
+
         turns = []
         for row in turn_rows:
+            if extra_cols is None:
+                extra_cols = [c for c in row if c not in known]
             speaker = row.get("speaker", [])
             if isinstance(speaker, str):
                 speaker = [speaker]
@@ -1469,15 +1983,19 @@ class ParquetBackend:
             # segments the transcript arrives as one unattributed turn, and
             # dropping it here would lose the text entirely rather than leave
             # it anonymous.
-            text = str(row.get("turn_text", "")).strip()
+            text = _text(row.get("turn_text")).strip()
             if not text:
                 continue
 
-            start_time = float(row.get("start_time", 0))
-            end_time = float(row.get("end_time", 0))
-            duration = float(row.get("duration", 0))
+            start_time = _number(row.get("start_time"), 0.0)
+            end_time = _number(row.get("end_time"), 0.0)
+            duration = _number(row.get("duration"), 0.0)
             if end_time <= start_time:
                 continue
+
+            extra = None
+            if extra_cols:
+                extra = {c: row.get(c) for c in extra_cols}
 
             try:
                 turn = Turn(
@@ -1486,7 +2004,7 @@ class ParquetBackend:
                     start_time=start_time,
                     end_time=end_time,
                     duration=duration,
-                    turn_count=int(row.get("turn_count", 0)),
+                    turn_count=int(_number(row.get("turn_count"), 0)),
                     mfcc1_sma3_mean=row.get("mfcc1_sma3_mean"),
                     mfcc2_sma3_mean=row.get("mfcc2_sma3_mean"),
                     mfcc3_sma3_mean=row.get("mfcc3_sma3_mean"),
@@ -1503,8 +2021,8 @@ class ParquetBackend:
                         "f0_semitone_from_27_5hz_sma3nz_stdev"
                     ),
                     f1_frequency_sma3nz_stdev=row.get("f1_frequency_sma3nz_stdev"),
-                    inferred_speaker_role=str(row.get("inferred_speaker_role", "")) or None,
-                    inferred_speaker_name=str(row.get("inferred_speaker_name", "")) or None,
+                    inferred_speaker_role=_text(row.get("inferred_speaker_role")) or None,
+                    inferred_speaker_name=_text(row.get("inferred_speaker_name")) or None,
                     # token_count since the rename; word_count is the
                     # same column under its old, misleading name in
                     # layouts built before it. Both mean aligned tokens
@@ -1517,6 +2035,8 @@ class ParquetBackend:
                     # on every row of an episode. Reading it from the row
                     # leaves every Turn.mp3_url None.
                     mp3_url=episode.mp3_url,
+                    person_id=_text(row.get("person_id")) or None,
+                    extra=extra,
                 )
                 turns.append(turn)
             except (ValueError, TypeError) as e:
@@ -1678,14 +2198,20 @@ class ParquetBackend:
         return sorted(pid for pid, loc in sm.items("turns_text")
                       if loc.part in local)
 
-    def _local_turn_tables(self, podcast_id: Optional[str] = None):
-        """
-        Turn tables already on disk, for scans that must not trigger a download.
+    #: What a scan hit carries. Everything else in the tree is never read.
+    _SCAN_COLUMNS = ("episode_id", "podcast_id", "turn_count", "turn_text",
+                     "start_time", "end_time", "duration",
+                     "inferred_speaker_role", "inferred_speaker_name")
 
-        Yields whole part files rather than per-podcast row groups: a scan reads
-        everything local anyway, and one read of a part beats a thousand reads
-        of the row groups inside it.
+    def _scan_batches(self, podcast_id: Optional[str], filt):
         """
+        Record batches of the local turn parts, projected to the scan columns.
+
+        A whole-corpus scan goes through ``pyarrow.dataset`` so parts are read
+        and decoded on several threads; one podcast is one row-group read.
+        """
+        import pyarrow.dataset as pads
+
         sm = self.shard_map
         if podcast_id is not None:
             loc = sm.locate("turns_text", podcast_id)
@@ -1694,16 +2220,27 @@ class ParquetBackend:
             rel = sm.relpath("turns_text", loc.part)
             if not self._source.exists_locally(rel):
                 return
-            path = os.path.join(self._source.root, rel)
-            yield self._open_parquet(path).read_row_group(loc.row_group)
+            pf = self._open_parquet(os.path.join(self._source.root, rel))
+            names = set(pf.schema_arrow.names)
+            cols = [c for c in self._SCAN_COLUMNS if c in names]
+            table = pf.read_row_group(loc.row_group, columns=cols)
+            if filt is not None:
+                table = table.filter(filt)
+            yield from table.to_batches()
             return
 
+        paths = []
         for part in sm.parts("turns_text"):
             rel = sm.relpath("turns_text", part)
-            if not self._source.exists_locally(rel):
-                continue
-            yield self._open_parquet(
-                os.path.join(self._source.root, rel)).read()
+            if self._source.exists_locally(rel):
+                paths.append(os.path.join(self._source.root, rel))
+        if not paths:
+            return
+        dataset = pads.dataset(paths, format="parquet")
+        names = set(dataset.schema.names)
+        cols = [c for c in self._SCAN_COLUMNS if c in names]
+        yield from dataset.to_batches(columns=cols, filter=filt,
+                                      batch_size=1 << 17, use_threads=True)
 
     def _scan_turns(
         self,
@@ -1713,6 +2250,7 @@ class ParquetBackend:
         podcast_id: Optional[str] = None,
         episode_id: Optional[str] = None,
         speaker_role: Optional[str] = None,
+        stop_after: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Search turn text by scanning local partitions, with no index.
@@ -1722,61 +2260,77 @@ class ParquetBackend:
         responsible for telling the user which case they are in.
 
         Ranking in "fts" mode is term frequency, not the BM25 the index gives.
+        "exact" and "regex" hits are unranked and come back in corpus order,
+        so with ``stop_after`` the scan ends once it has that many; "fts" has
+        to see every hit to rank them and ignores it.
         """
         import pyarrow.compute as pc
+        import pyarrow.dataset as pads
+
+        if episode_id is not None and podcast_id is None:
+            # An episode lives in one row group; find it rather than scan.
+            pids = self.podcast_ids_for_episodes([episode_id])
+            if not pids:
+                return []
+            podcast_id = pids[0]
+
+        filt = None
+        if episode_id is not None:
+            filt = pads.field("episode_id") == episode_id
+        if speaker_role is not None:
+            e = pads.field("inferred_speaker_role") == speaker_role
+            filt = e if filt is None else (filt & e)
 
         terms = [t for t in query.lower().split() if t] or [query.lower()]
+        if mode == "fts" or stop_after is None:
+            stop_after = None
         results: List[Dict[str, Any]] = []
 
-        for table in self._local_turn_tables(podcast_id):
-            if table.num_rows == 0:
+        for batch in self._scan_batches(podcast_id, filt):
+            if batch.num_rows == 0:
                 continue
-            text = table.column("turn_text")
-
+            text = batch.column("turn_text")
             if mode == "regex":
                 mask = pc.match_substring_regex(text, query)
-                scores = None
             elif mode == "exact":
                 mask = pc.match_substring(text, query, ignore_case=True)
-                scores = None
-            else:  # "fts": every term must appear; rank by term frequency
+            else:  # "fts": every term must appear
                 mask = None
-                counts = None
                 for term in terms:
                     m = pc.match_substring(text, term, ignore_case=True)
                     mask = m if mask is None else pc.and_(mask, m)
-                    c = pc.count_substring(text, term, ignore_case=True)
-                    counts = c if counts is None else pc.add(counts, c)
-                scores = counts
-
-            if episode_id is not None:
-                mask = pc.and_(mask, pc.equal(table.column("episode_id"), episode_id))
-            if speaker_role is not None:
-                mask = pc.and_(
-                    mask, pc.equal(table.column("inferred_speaker_role"), speaker_role)
-                )
-
-            idxs = pc.indices_nonzero(mask).to_pylist()
-            if not idxs:
+            hits = batch.filter(pc.fill_null(mask, False))
+            if hits.num_rows == 0:
                 continue
 
-            cols = {n: table.column(n) for n in table.column_names}
-            score_list = scores.to_pylist() if scores is not None else None
-            for i in idxs:
-                turn_text = cols["turn_text"][i].as_py() or ""
+            if mode == "fts":
+                # Term frequency, counted on the hits only.
+                htext = hits.column("turn_text")
+                counts = None
+                for term in terms:
+                    c = pc.count_substring(htext, term, ignore_case=True)
+                    counts = c if counts is None else pc.add(counts, c)
+                scores = counts.to_pylist()
+            else:
+                scores = None
+
+            for i, row in enumerate(hits.to_pylist()):
+                turn_text = row.get("turn_text") or ""
                 results.append({
-                    "episode_id": cols["episode_id"][i].as_py(),
-                    "podcast_id": cols["podcast_id"][i].as_py(),
-                    "turn_count": cols["turn_count"][i].as_py(),
+                    "episode_id": row.get("episode_id"),
+                    "podcast_id": row.get("podcast_id"),
+                    "turn_count": row.get("turn_count"),
                     "turn_text": turn_text,
-                    "start_time": cols["start_time"][i].as_py(),
-                    "end_time": cols["end_time"][i].as_py(),
-                    "duration": cols["duration"][i].as_py(),
-                    "speaker_role": cols["inferred_speaker_role"][i].as_py(),
-                    "speaker_name": cols["inferred_speaker_name"][i].as_py(),
+                    "start_time": row.get("start_time"),
+                    "end_time": row.get("end_time"),
+                    "duration": row.get("duration"),
+                    "speaker_role": row.get("inferred_speaker_role"),
+                    "speaker_name": row.get("inferred_speaker_name"),
                     "word_count": len(turn_text.split()),
-                    "score": float(score_list[i]) if score_list else 1.0,
+                    "score": float(scores[i]) if scores is not None else 1.0,
                 })
+            if stop_after is not None and len(results) >= stop_after:
+                break
 
         results.sort(key=lambda r: r["score"], reverse=True)
         return results
@@ -1884,6 +2438,7 @@ class ParquetBackend:
             rows = self._scan_turns(
                 query, mode=mode, podcast_id=podcast_id,
                 episode_id=episode_id, speaker_role=speaker_role,
+                stop_after=offset + limit,
             )
             return rows[offset:offset + limit]
 
@@ -1901,6 +2456,7 @@ class ParquetBackend:
             rows = self._scan_turns(
                 query, mode=mode, podcast_id=podcast_id,
                 episode_id=episode_id, speaker_role=speaker_role,
+                stop_after=offset + limit,
             )
             return rows[offset:offset + limit]
 

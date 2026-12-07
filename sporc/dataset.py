@@ -337,6 +337,7 @@ class SPORCDataset:
             parquet_dir, source=source,
             load_audio_features=load_audio_features)
         self._loaded = True
+        self._duckdb_con = None
 
         if subset is not None:
             info = self.prefetch(subset)
@@ -498,6 +499,32 @@ class SPORCDataset:
         pinfo = self._parquet_backend.get_podcast_by_name(name)
         return self._parquet_backend.build_podcast_object(pinfo["podcast_id"])
 
+    def get_podcast(self, podcast_id: str) -> Podcast:
+        """
+        The podcast with this ``podcast_id``.
+
+        Raises:
+            NotFoundError: if no podcast in the loaded view has that id.
+        """
+        if not self._parquet_backend.in_view(podcast_id):
+            raise NotFoundError(f"No podcast with id {podcast_id!r}")
+        return self._parquet_backend.build_podcast_object(podcast_id)
+
+    def get_episode(self, episode_id: str) -> Episode:
+        """
+        The episode with this ``episode_id``.
+
+        A lookup in the catalog's id index, then one row-group read.
+
+        Raises:
+            NotFoundError: if no episode in the loaded view has that id.
+        """
+        backend = self._parquet_backend
+        pids = backend.podcast_ids_for_episodes([episode_id])
+        if not pids or not backend.in_view(pids[0]):
+            raise NotFoundError(f"No episode with id {episode_id!r}")
+        return backend.build_episode_object(pids[0], episode_id)
+
     def search_episodes(self, max_episodes: Optional[int] = None,
                         sampling_mode: str = "first", **criteria) -> List[Episode]:
         """
@@ -507,6 +534,14 @@ class SPORCDataset:
             max_episodes: Maximum number of episodes to return (None for all)
             sampling_mode: How to sample episodes ("first" or "random")
             **criteria (Any): Search criteria including:
+                - where: Filter on any episode-catalog column, e.g.
+                  ``{"topic_type": "nutrition"}``. See :mod:`sporc.filters`.
+                - podcast_where: The same, on podcast-catalog columns.
+                - start_date, end_date: Inclusive date bounds. A bare end
+                  date covers that whole day.
+                - date_column: The column the date bounds apply to
+                  (default ``episode_date``).
+                - podcast_ids, episode_ids: Restrict to these.
                 - min_duration: Minimum duration in seconds
                 - max_duration: Maximum duration in seconds
                 - min_speakers: Minimum number of speakers
@@ -529,26 +564,51 @@ class SPORCDataset:
         # to the DataFrame before converting to dicts -- so a bounded search
         # neither materializes the whole match set nor builds (and, on a lazy
         # source, downloads) more partitions than asked for.
-        rows = self._parquet_backend.search_episodes(
-            max_results=max_episodes, sampling_mode=sampling_mode, **criteria)
+        keys = list(self._parquet_backend.iter_episode_keys(
+            max_results=max_episodes, sampling_mode=sampling_mode, **criteria))
 
         # An unbounded search can match most of the corpus; building each row
         # reads a partition, so warn before doing it in bulk -- the same guard
         # get_all_episodes() and get_all_podcasts() carry.
         if max_episodes is None:
             self._warn_if_whole_corpus(
-                len(rows), "search_episodes()", "max_episodes=N")
+                len(keys), "search_episodes()", "max_episodes=N")
 
         episodes = []
-        for row in rows:
+        for pid, eid in keys:
             try:
-                ep = self._parquet_backend.build_episode_object(
-                    row.get("podcast_id", ""), row.get("episode_id", ""),
-                )
-                episodes.append(ep)
+                episodes.append(
+                    self._parquet_backend.build_episode_object(pid, eid))
             except Exception as e:
                 logger.debug("Skipping episode during search: %s", e)
         return episodes
+
+    def search_podcasts(self, max_podcasts: Optional[int] = None,
+                        sampling_mode: str = "first",
+                        **criteria) -> List[Podcast]:
+        """
+        Podcasts matching *criteria*, as Podcast objects.
+
+        Criteria: ``where`` over any podcast-catalog column (``{"centrality":
+        "core"}``), ``category``, ``subcategory``, ``host_name``,
+        ``guest_name``, ``podcast_name``, ``language``, ``podcast_ids``.
+        Building each Podcast reads its episodes, so bound it with
+        ``max_podcasts``, or use :meth:`podcasts_frame` for a table.
+        """
+        rows = self._parquet_backend.search_podcasts(
+            max_results=max_podcasts, sampling_mode=sampling_mode,
+            columns=["podcast_id"], **criteria)
+        if max_podcasts is None:
+            self._warn_if_whole_corpus(len(rows), "search_podcasts()",
+                                       "max_podcasts=N or podcasts_frame()")
+        podcasts = []
+        for row in rows:
+            try:
+                podcasts.append(
+                    self._parquet_backend.build_podcast_object(row["podcast_id"]))
+            except Exception as e:
+                logger.debug("Skipping podcast during search: %s", e)
+        return podcasts
 
     def search_episodes_by_subcategory(self, subcategory: str,
                                        **additional_criteria) -> List[Episode]:
@@ -643,40 +703,38 @@ class SPORCDataset:
             Costs one partition read per episode's podcast. Prefer
             ``iterate_episodes(max_episodes=N)`` on the full corpus.
         """
-        rows = self._parquet_backend.search_episodes()
-        self._warn_if_whole_corpus(len(rows), "get_all_episodes()",
+        keys = list(self._parquet_backend.iter_episode_keys())
+        self._warn_if_whole_corpus(len(keys), "get_all_episodes()",
                                    "iterate_episodes(max_episodes=N)")
         episodes = []
-        for row in rows:
+        for pid, eid in keys:
             try:
-                ep = self._parquet_backend.build_episode_object(
-                    row["podcast_id"], row["episode_id"]
-                )
-                episodes.append(ep)
+                episodes.append(
+                    self._parquet_backend.build_episode_object(pid, eid))
             except Exception as e:
                 logger.debug("Skipping episode: %s", e)
         return episodes
 
     def iterate_episodes(self, max_episodes: Optional[int] = None,
-                         sampling_mode: str = "first") -> Iterator[Episode]:
+                         sampling_mode: str = "first",
+                         **criteria) -> Iterator[Episode]:
         """
-        Iterate over all episodes in the dataset.
+        Iterate over episodes, optionally only those matching *criteria*.
 
         Args:
             max_episodes: Maximum number of episodes to yield (None for all)
             sampling_mode: How to sample episodes ("first" or "random")
+            **criteria (Any): Anything :meth:`search_episodes` accepts.
+
+        Only the two id columns are read from the catalog, a batch at a time,
+        so starting an iteration over ten million episodes costs the same as
+        over ten.
         """
-        # Bound in the backend: a "first" limit slices the catalog before it is
-        # converted to dicts, so iterate_episodes(max_episodes=10) no longer
-        # materializes the entire catalog just to yield the first ten.
-        rows = self._parquet_backend.search_episodes(
-            max_results=max_episodes, sampling_mode=sampling_mode)
-        for row in rows:
+        for pid, eid in self._parquet_backend.iter_episode_keys(
+                max_results=max_episodes, sampling_mode=sampling_mode,
+                **criteria):
             try:
-                ep = self._parquet_backend.build_episode_object(
-                    row["podcast_id"], row["episode_id"]
-                )
-                yield ep
+                yield self._parquet_backend.build_episode_object(pid, eid)
             except Exception as e:
                 logger.debug("Skipping episode during iteration: %s", e)
 
@@ -950,6 +1008,8 @@ class SPORCDataset:
                     speakers: bool = False,
                     podcast_ids: Optional[Iterable[str]] = None,
                     episode_ids: Optional[Iterable[str]] = None,
+                    where: Optional[Dict[str, Any]] = None,
+                    episode_filter: Optional[Dict[str, Any]] = None,
                     sort: bool = True, allow_large: bool = False) -> "DataFrame":
         """
         Every turn in the loaded view, as a pandas DataFrame.
@@ -971,7 +1031,13 @@ class SPORCDataset:
             speakers: Add ``is_overlapping``, ``primary_speaker``, ``is_host``,
                 ``is_guest``, ``has_inferred_speaker``, ``has_inferred_role``.
             podcast_ids: Restrict to these podcasts.
-            episode_ids: Restrict to these episodes.
+            episode_ids: Restrict to these episodes. Only their podcasts' row
+                groups are read.
+            where: Filter on turn columns, e.g. ``{"block_kind": "content"}``.
+                See :mod:`sporc.filters` for the forms a filter can take.
+            episode_filter: Keep turns of episodes matching these catalog
+                criteria -- whatever :meth:`search_episodes` accepts, e.g.
+                ``{"where": {"topic_type": "nutrition"}}``.
             sort: Order by ``(episode_id, start_time, turn_count)``, matching
                 ``Episode.turns``.
             allow_large: Skip the size guard.
@@ -988,12 +1054,17 @@ class SPORCDataset:
         return frames.turns_frame(
             self._parquet_backend, columns, metrics=metrics,
             acoustics=acoustics, speakers=speakers, podcast_ids=podcast_ids,
-            episode_ids=episode_ids, sort=sort, allow_large=allow_large)
+            episode_ids=episode_ids, where=where,
+            episode_filter=episode_filter, sort=sort, allow_large=allow_large)
 
     def iter_turns_frames(self, columns: Optional[List[str]] = None, *,
                           metrics: bool = False, acoustics: bool = False,
                           speakers: bool = False,
                           podcast_ids: Optional[Iterable[str]] = None,
+                          episode_ids: Optional[Iterable[str]] = None,
+                          where: Optional[Dict[str, Any]] = None,
+                          episode_filter: Optional[Dict[str, Any]] = None,
+                          by: str = "part",
                           sort: bool = True) -> Iterator["DataFrame"]:
         """
         The same turns, one DataFrame per part file.
@@ -1004,13 +1075,17 @@ class SPORCDataset:
             totals = Counter()
             for chunk in ds.iter_turns_frames(columns=["inferred_speaker_role"]):
                 totals.update(chunk.inferred_speaker_role.value_counts())
+
+        ``by="podcast"`` yields one frame per podcast instead. ``where``,
+        ``episode_ids`` and ``episode_filter`` work as in :meth:`turns_frame`.
         """
         from . import frames
 
         return frames.iter_turns_frames(
             self._parquet_backend, columns, metrics=metrics,
             acoustics=acoustics, speakers=speakers, podcast_ids=podcast_ids,
-            sort=sort)
+            episode_ids=episode_ids, where=where,
+            episode_filter=episode_filter, by=by, sort=sort)
 
     def turns_dataset(self, *,
                       podcast_ids: Optional[Iterable[str]] = None) -> Any:
@@ -1027,8 +1102,8 @@ class SPORCDataset:
 
     def episodes_frame(self, columns: Optional[List[str]] = None, *,
                        parse_dates: bool = True, metrics: bool = False,
-                       podcast_ids: Optional[Iterable[str]] = None
-                       ) -> "DataFrame":
+                       podcast_ids: Optional[Iterable[str]] = None,
+                       **criteria: Any) -> "DataFrame":
         """
         The episode catalog for the loaded view, as a DataFrame.
 
@@ -1037,6 +1112,15 @@ class SPORCDataset:
         Passing the raw column to ``pd.to_datetime`` yields dates in 1970 and
         raises nothing, so this is on by default.
 
+        Takes the filters :meth:`search_episodes` does -- ``where`` over any
+        catalog column, ``podcast_where``, ``start_date``/``end_date`` and the
+        named criteria -- and applies them before building the DataFrame::
+
+            ds.episodes_frame(["episode_id", "topic_type"],
+                              where={"ep_subtopics": "nutrition"},
+                              podcast_where={"centrality": "core"},
+                              start_date="2020-03-01", end_date="2021-06-30")
+
         Honours ``subset=`` pinning; use :meth:`catalog` for the corpus-wide
         catalog.
         """
@@ -1044,21 +1128,200 @@ class SPORCDataset:
 
         return frames.episodes_frame(
             self._parquet_backend, columns, parse_dates=parse_dates,
-            metrics=metrics, podcast_ids=podcast_ids)
+            metrics=metrics, podcast_ids=podcast_ids, **criteria)
 
     def podcasts_frame(self, columns: Optional[List[str]] = None, *,
-                       podcast_ids: Optional[Iterable[str]] = None
-                       ) -> "DataFrame":
+                       podcast_ids: Optional[Iterable[str]] = None,
+                       **criteria: Any) -> "DataFrame":
         """
         The podcast catalog for the loaded view, as a DataFrame.
 
+        Takes the filters :meth:`search_podcasts` does, ``where`` included.
         Honours ``subset=`` pinning; use :meth:`catalog` for the corpus-wide
         catalog.
         """
         from . import frames
 
         return frames.podcasts_frame(self._parquet_backend, columns,
-                                     podcast_ids=podcast_ids)
+                                     podcast_ids=podcast_ids, **criteria)
+
+    def transcripts_frame(self, columns: Optional[List[str]] = None, *,
+                          podcast_ids: Optional[Iterable[str]] = None,
+                          episode_ids: Optional[Iterable[str]] = None,
+                          episode_filter: Optional[Dict[str, Any]] = None,
+                          where: Optional[Dict[str, Any]] = None,
+                          allow_large: bool = False) -> "DataFrame":
+        """
+        Transcripts as a DataFrame: ``episode_id``, ``podcast_id``,
+        ``transcript`` by default.
+
+        Select episodes with ``episode_filter`` (catalog criteria, as for
+        :meth:`search_episodes`) or ``episode_ids``; only their podcasts' row
+        groups are read. About a hundred times faster than reading
+        ``Episode.transcript`` one object at a time.
+        """
+        from . import frames
+
+        return frames.transcripts_frame(
+            self._parquet_backend, columns, podcast_ids=podcast_ids,
+            episode_ids=episode_ids, episode_filter=episode_filter,
+            where=where, allow_large=allow_large)
+
+    def words_frame(self, columns: Optional[List[str]] = None, *,
+                    podcast_ids: Optional[Iterable[str]] = None,
+                    episode_ids: Optional[Iterable[str]] = None,
+                    episode_filter: Optional[Dict[str, Any]] = None,
+                    where: Optional[Dict[str, Any]] = None,
+                    sort: bool = True,
+                    allow_large: bool = False) -> "DataFrame":
+        """
+        Word-level timings, for datasets with a ``turns/words`` tree.
+
+        SPoRC has none; this raises ``IndexNotBuiltError`` there.
+        """
+        from . import frames
+
+        return frames.words_frame(
+            self._parquet_backend, columns, podcast_ids=podcast_ids,
+            episode_ids=episode_ids, episode_filter=episode_filter,
+            where=where, sort=sort, allow_large=allow_large)
+
+    # ------------------------------------------------------------------
+    # People
+    #
+    # For datasets with a speaker/person layer (metadata/speakers.parquet and
+    # friends). SPoRC itself has none; there, identity is the inferred speaker
+    # name -- use turns_frame(where={"inferred_speaker_name": ...}) and the
+    # host/guest name indexes. See sporc/persons.py.
+    # ------------------------------------------------------------------
+
+    def get_person(self, person_id: str) -> Any:
+        """Everything the person layer knows about *person_id*, as a Person."""
+        return self._parquet_backend.get_person(person_id)
+
+    def search_persons(self, name: str, *, exact: bool = False,
+                       limit: Optional[int] = 100) -> List[Any]:
+        """People whose name (or a recorded variant) matches *name*."""
+        return self._parquet_backend.search_persons(name, exact=exact,
+                                                    limit=limit)
+
+    def speakers_frame(self, columns: Optional[List[str]] = None, *,
+                       podcast_ids: Optional[Iterable[str]] = None,
+                       episode_ids: Optional[Iterable[str]] = None,
+                       person_ids: Optional[Iterable[str]] = None,
+                       where: Optional[Dict[str, Any]] = None) -> "DataFrame":
+        """One row per diarized voice per episode."""
+        from . import frames
+
+        return frames.speakers_frame(
+            self._parquet_backend, columns, podcast_ids=podcast_ids,
+            episode_ids=episode_ids, person_ids=person_ids, where=where)
+
+    def appearances_frame(self, columns: Optional[List[str]] = None, *,
+                          podcast_ids: Optional[Iterable[str]] = None,
+                          episode_ids: Optional[Iterable[str]] = None,
+                          person_ids: Optional[Iterable[str]] = None,
+                          where: Optional[Dict[str, Any]] = None
+                          ) -> "DataFrame":
+        """One row per person per episode, with their role in it."""
+        from . import frames
+
+        return frames.appearances_frame(
+            self._parquet_backend, columns, podcast_ids=podcast_ids,
+            episode_ids=episode_ids, person_ids=person_ids, where=where)
+
+    def persons_frame(self, columns: Optional[List[str]] = None, *,
+                      person_ids: Optional[Iterable[str]] = None,
+                      where: Optional[Dict[str, Any]] = None) -> "DataFrame":
+        """The person table."""
+        from . import frames
+
+        return frames.persons_frame(self._parquet_backend, columns,
+                                    person_ids=person_ids, where=where)
+
+    def person_turns(self, person_ids: Any,
+                     columns: Optional[List[str]] = None, *,
+                     where: Optional[Dict[str, Any]] = None,
+                     sort: bool = True,
+                     allow_large: bool = False) -> "DataFrame":
+        """
+        Every turn the given people spoke, across episodes and podcasts.
+
+        For comparing what one person says from appearance to appearance::
+
+            turns = ds.person_turns("Dave Asprey", ["episode_id", "turn_text"],
+                                    where={"block_kind": "content"})
+        """
+        from . import frames
+
+        return frames.person_turns(self._parquet_backend, person_ids, columns,
+                                   where=where, sort=sort,
+                                   allow_large=allow_large)
+
+    def person_network(self, kind: str = "host_guest", *,
+                       roles: Optional[Iterable[str]] = None,
+                       podcast_ids: Optional[Iterable[str]] = None,
+                       min_episodes: int = 1,
+                       include_show_scoped: bool = False,
+                       require_corroborated: bool = False) -> "DataFrame":
+        """
+        An edge list: ``host_guest``, ``cooccurrence``, ``person_podcast`` or
+        ``shared_person`` (podcasts linked by the people they share). See
+        :func:`sporc.frames.person_network`.
+        """
+        from . import frames
+
+        return frames.person_network(
+            self._parquet_backend, kind, roles=roles, podcast_ids=podcast_ids,
+            min_episodes=min_episodes,
+            include_show_scoped=include_show_scoped,
+            require_corroborated=require_corroborated)
+
+    def speaker_embeddings(self, *, person_ids: Any = None,
+                           episode_ids: Optional[Iterable[str]] = None,
+                           podcast_ids: Optional[Iterable[str]] = None,
+                           normalize: bool = False):
+        """
+        Voice embeddings as ``(keys, matrix)``: a DataFrame describing each row
+        and a float32 numpy array, one embedding per row.
+        """
+        from . import frames
+
+        return frames.speaker_embeddings(
+            self._parquet_backend, person_ids=person_ids,
+            episode_ids=episode_ids, podcast_ids=podcast_ids,
+            normalize=normalize)
+
+    # ------------------------------------------------------------------
+    # SQL
+    # ------------------------------------------------------------------
+
+    def duckdb(self, *, download: bool = False, threads: Optional[int] = None,
+               fresh: bool = False) -> Any:
+        """
+        A DuckDB connection with a view for every table in the dataset.
+
+        ``episodes``, ``podcasts``, ``turns``, ``turn_metrics``,
+        ``acoustics``, ``episode_text`` and ``words`` (when the dataset has
+        them), and every ``metadata/*.parquet`` under its own name. The
+        ``episodes``/``podcasts``/tree views honour ``subset=`` pinning. The
+        connection is made once and reused; ``fresh=True`` makes a new one.
+        See :mod:`sporc.sql`.
+        """
+        from . import sql
+
+        if fresh or getattr(self, "_duckdb_con", None) is None:
+            self._duckdb_con = sql.connect(self._parquet_backend,
+                                           download=download, threads=threads)
+        return self._duckdb_con
+
+    def sql(self, query: str, params: Optional[List[Any]] = None
+            ) -> "DataFrame":
+        """Run *query* on :meth:`duckdb` and return a DataFrame."""
+        con = self.duckdb()
+        cur = con.execute(query, params) if params is not None \
+            else con.execute(query)
+        return cur.df()
 
     def episode_metrics_frame(self, columns: Optional[List[str]] = None, *,
                               podcast_ids: Optional[Iterable[str]] = None
@@ -1169,8 +1432,8 @@ class SPORCDataset:
         path means.
 
         Args:
-            tree: ``"episodes"``, ``"turns_text"``, ``"turns_metrics"`` or
-                ``"acoustics"``.
+            tree: ``"episodes"``, ``"turns_text"``, ``"turns_metrics"``,
+                ``"acoustics"``, or ``"words"`` where the dataset has it.
         """
         return self._parquet_backend.part_paths(tree, podcast_ids)
 

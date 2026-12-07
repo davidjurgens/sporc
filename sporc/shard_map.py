@@ -36,6 +36,8 @@ TREE_DIRS = {
     "turns_text": "turns/text",
     "turns_metrics": "turns/metrics",
     "acoustics": "acoustics",
+    # Optional: word-level timings. SPoRC has none; derived datasets may.
+    "words": "turns/words",
 }
 
 

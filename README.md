@@ -109,6 +109,28 @@ named = turns[~turns.inferred_speaker_name.isin(PLACEHOLDER_SPEAKERS)]
 `sporc columns <table>` prints what is in a table from the shell, with no data
 downloaded and no token needed.
 
+### Filters, SQL and derived corpora
+
+`where=` filters on any catalog or tree column, including ones a derived
+dataset adds, and works the same in the object and frame APIs:
+
+```python
+eps = sporc.episodes_frame(["episode_id", "episode_date"],
+                           where={"language": "en", "duration_seconds": (1800, None)},
+                           start_date="2020-05-01", end_date="2020-05-31")
+sporc.get_episode(eps.episode_id[0])
+
+# One query instead of a loop (needs `pip install duckdb`).
+sporc.sql("SELECT language, count(*) FROM episodes GROUP BY 1")
+```
+
+A corpus built in the SPoRC layout can also ship a person layer, word timings
+and speaker embeddings, which `get_person()`, `person_turns()`,
+`person_network()`, `words_frame()` and `speaker_embeddings()` read. See
+[Building a dataset](https://sporc.readthedocs.io/en/latest/custom-datasets/)
+for the format and `scripts/validate_layout.py` to check one. The catalogs are
+memory-mapped, so a ten-million-episode catalog opens in seconds.
+
 ## Data Access
 
 The corpus is ~57 GB and partitioned by podcast, so each podcast is fetched as a

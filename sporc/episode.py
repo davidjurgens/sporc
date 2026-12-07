@@ -11,6 +11,7 @@ import json
 from enum import Enum
 
 from .turn import Turn
+from .constants import GUEST_ROLES, HOST_ROLES, NON_CONTENT_BLOCK_KINDS
 from .exceptions import NotFoundError
 
 
@@ -196,10 +197,19 @@ class Episode:
     last_update: Optional[int] = None
     created_on: Optional[int] = None
 
+    # Catalog and partition columns this class has no field for, by name:
+    # topic labels, subscriber counts or quality flags in a derived corpus.
+    # None when the dataset has nothing beyond the standard columns.
+    extra: Optional[Dict[str, Any]] = field(default=None, repr=False)
+
     # Set from the catalog when the backend builds the episode. Absent on
     # hand-built objects, where the id properties derive them from the urls.
     _episode_id: Optional[str] = field(default=None, repr=False)
     _podcast_id: Optional[str] = field(default=None, repr=False)
+
+    # Loaders for the optional person and word layers, set by the backend.
+    _speaker_loader: Optional[Callable] = field(default=None, repr=False)
+    _words_loader: Optional[Callable] = field(default=None, repr=False)
 
     # Internal data
     _turns: List[Turn] = field(default_factory=list, repr=False)
@@ -593,12 +603,62 @@ class Episode:
         ]
 
     def get_host_turns(self) -> List[Turn]:
-        """Get all turns by hosts."""
-        return self.get_turns_by_role("host")
+        """
+        Turns by hosts, co-hosts included.
+
+        Every role in :data:`sporc.constants.HOST_ROLES` counts. Use
+        ``get_turns_by_role("host")`` for the exact string only.
+        """
+        self._require_turns()
+        return [t for t in self._turns if t.inferred_speaker_role in HOST_ROLES]
 
     def get_guest_turns(self) -> List[Turn]:
-        """Get all turns by guests."""
-        return self.get_turns_by_role("guest")
+        """Turns by guests."""
+        self._require_turns()
+        return [t for t in self._turns
+                if t.inferred_speaker_role in GUEST_ROLES]
+
+    def content_turns(self, exclude_block_kinds=NON_CONTENT_BLOCK_KINDS
+                      ) -> List[Turn]:
+        """
+        Turns that are part of the conversation.
+
+        Drops turns whose ``block_kind`` is in *exclude_block_kinds* -- inserted
+        adverts, recorded intros and outros, ASR loops. On a dataset without a
+        ``block_kind`` column every turn is kept, since nothing marks any of
+        them as something else.
+        """
+        self._require_turns()
+        excluded = frozenset(exclude_block_kinds)
+        return [t for t in self._turns if t.block_kind not in excluded]
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """A field or an extra column by name, or *default*."""
+        if name in self.__dataclass_fields__ and not name.startswith("_"):
+            return getattr(self, name)
+        return (self.extra or {}).get(name, default)
+
+    @property
+    def speakers(self) -> List[Dict[str, Any]]:
+        """
+        One row per diarized speaker in this episode, from ``speakers.parquet``.
+
+        Each row has at least ``label``, ``person_id`` and ``role``, plus
+        whatever else the dataset records (seconds spoken, a display name).
+        Empty when the dataset has no speaker table; SPoRC does not ship one.
+        """
+        if self._speaker_loader is None:
+            return []
+        return self._speaker_loader()
+
+    def words_frame(self):
+        """
+        Word-level timings for this episode as a DataFrame, if the dataset has
+        a words tree (``turns/words``). None otherwise.
+        """
+        if self._words_loader is None:
+            return None
+        return self._words_loader()
 
     def sliding_window(self, window_size: int, overlap: int = 0,
                       start_index: Optional[int] = None, end_index: Optional[int] = None) -> Iterator[TurnWindow]:
@@ -825,6 +885,15 @@ class Episode:
         """Load turns via the turn loader if available and not yet loaded."""
         if not self._turns_loaded and self._turn_loader is not None:
             self._turn_loader()
+
+    def _require_turns(self) -> None:
+        """Load turns, or raise if this episode has no way to."""
+        self._ensure_turns_loaded()
+        if not self._turns_loaded:
+            raise RuntimeError(
+                "Turns not loaded. Episodes from SPORCDataset load turns on "
+                "demand; this episode has no turn loader attached."
+            )
 
     @property
     def has_turn_data(self) -> bool:

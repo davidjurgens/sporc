@@ -102,7 +102,10 @@ nav:
   - Tutorials: tutorials.md
   - Guides:
       - DataFrames: guides/dataframes.md
+      - Filtering with where=: guides/filtering.md
       - Searching the corpus: guides/searching.md
+      - People across episodes: guides/people.md
+      - SQL with DuckDB: guides/sql.md
       - Data loading & subsets: guides/loading.md
       - Categories: guides/categories.md
       - Conversation analysis: guides/conversation-analysis.md
@@ -116,6 +119,8 @@ nav:
       - Episode: reference/episode.md
       - Turn: reference/turn.md
       - DataFrames & schema: reference/frames.md
+      - People, filters & SQL: reference/people.md
       - Phonetics: reference/phonetics.md
       - Exceptions & constants: reference/misc.md
+  - Building a dataset: custom-datasets.md
   - Contributing: contributing.md

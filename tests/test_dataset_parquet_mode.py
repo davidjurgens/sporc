@@ -308,9 +308,10 @@ class TestGetAllWarnsBeforeReadingTheCorpus:
 
     def test_get_all_episodes_warns_on_its_own_row_count(self, caplog):
         ds = _make_dataset()
-        ds._parquet_backend.search_episodes.return_value = [
-            {"podcast_id": "p", "episode_id": f"e{i}"} for i in range(10_000)
-        ]
+        # The dataset walks episode keys rather than whole catalog rows, so
+        # ten million episodes never become ten million dicts.
+        ds._parquet_backend.iter_episode_keys.return_value = iter(
+            [("p", f"e{i}") for i in range(10_000)])
         with caplog.at_level("WARNING"):
             ds.get_all_episodes()
         assert len(caplog.records) == 1
