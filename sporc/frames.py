@@ -27,7 +27,8 @@ Three things worth knowing before you use it:
 """
 
 import logging
-from typing import TYPE_CHECKING, Iterable, Iterator, List, Optional
+from typing import (TYPE_CHECKING, Any, Iterable, Iterator, List, Optional,
+                    Union)
 
 from . import schema
 from .exceptions import FrameTooLargeError
@@ -803,7 +804,7 @@ def episodes_frame(backend: "ParquetBackend",
                    parse_dates: bool = True,
                    metrics: bool = False,
                    podcast_ids: Optional[Iterable[str]] = None,
-                   **criteria) -> "pd.DataFrame":
+                   **criteria: Any) -> "pd.DataFrame":
     """
     The episode catalog for the current view, as a DataFrame.
 
@@ -1169,7 +1170,8 @@ def persons_frame(backend: "ParquetBackend",
                                 where=where).to_pandas()
 
 
-def person_turns(backend: "ParquetBackend", person_ids,
+def person_turns(backend: "ParquetBackend",
+                 person_ids: Union[str, Iterable[str]],
                  columns: Optional[List[str]] = None, *,
                  where: Optional[dict] = None,
                  sort: bool = True,
