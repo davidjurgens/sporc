@@ -912,3 +912,28 @@ class TestLayoutFormat2:
         json.dump(m, open(path, "w"))
         with pytest.raises(DatasetAccessError, match="99.0"):
             SPORCDataset(parquet_dir=root, allow_downloads=False)
+
+
+def test_repack_keeps_tree_docs_and_layout_details(tmp_path):
+    src = build_layout(str(tmp_path / "v1"))
+    with open(os.path.join(src, "episodes", "README.md"), "w") as f:
+        f.write("episodes docs")
+    path = os.path.join(src, "manifest.json")
+    m = json.load(open(path))
+    m["layout"] = {"style": "one row group per podcast", "note": "old",
+                   "ordering": "category, podcast_id",
+                   "trees": {"episodes": {"files": 2, "row_groups": 3,
+                                          "description": "kept"}}}
+    json.dump(m, open(path, "w"))
+    dest = str(tmp_path / "v2")
+    r = subprocess.run([sys.executable, "-I", os.path.join(
+        REPO, "scripts", "repack_layout.py"), src, dest],
+        capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert open(os.path.join(dest, "episodes", "README.md")).read() == \
+        "episodes docs"
+    lay = json.load(open(os.path.join(dest, "manifest.json")))["layout"]
+    assert lay["format"] == 2 and "note" not in lay
+    assert lay["ordering"] == "category, podcast_id"
+    assert lay["trees"]["episodes"] == dict(
+        lay["trees"]["episodes"], files=1, row_groups=1, description="kept")

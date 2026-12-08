@@ -126,7 +126,8 @@ def main(argv=None):
 
     placed = {"linked": 0, "copied": 0}
     for f in sorted(glob.glob(os.path.join(src, "**", "*"), recursive=True)):
-        if not os.path.isfile(f) or os.path.dirname(f) in skip_dirs:
+        if not os.path.isfile(f) or (os.path.dirname(f) in skip_dirs
+                                     and f.endswith(".parquet")):
             continue
         rel = os.path.relpath(f, src)
         name = os.path.basename(f)
@@ -169,9 +170,34 @@ def main(argv=None):
     if layout._version_tuple(need) < layout._version_tuple(
             layout.MIN_SPORC_VERSION):
         manifest["sporc_min_version"] = layout.MIN_SPORC_VERSION
-    old_layout = manifest.get("layout") or {}
-    manifest["layout"] = {
+    # Keep whatever else the source recorded about its layout, minus the
+    # descriptions packing makes untrue, and refresh the per-tree figures.
+    old_layout = dict(manifest.get("layout") or {})
+    for stale in ("style", "note"):
+        old_layout.pop(stale, None)
+    trees_info = old_layout.get("trees")
+    if isinstance(trees_info, dict):
+        for tree in rewrite:
+            info = trees_info.get(tree)
+            if not isinstance(info, dict):
+                continue
+            tree_rows = [r for r in new_rows if r["tree"] == tree]
+            parts = glob.glob(os.path.join(stage, TREE_DIRS[tree],
+                                           "*.parquet"))
+            info.update(files=len(parts),
+                        row_groups=len({(r["part"], r["row_group"])
+                                        for r in tree_rows}),
+                        bytes=sum(os.path.getsize(f) for f in parts))
+    meta_info = old_layout.get("metadata")
+    if isinstance(meta_info, dict) and "shard_map.parquet" in meta_info:
+        meta_info.pop("shard_map.parquet")
+        meta_info[layout.SHARD_MAP_FILES[2]] = {
+            "bytes": os.path.getsize(os.path.join(stage, smap_rel)),
+            "rows": n}
+    manifest["layout"] = dict(old_layout, **{
         "format": layout.FORMAT_VERSION,
+        "style": "sorted parts; packed row groups in "
+                 + ", ".join(rewrite) + ", one podcast per row group elsewhere",
         "spec": "https://github.com/davidjurgens/sporc/blob/main/docs/layout-spec.md",
         "shard_map": smap_rel,
         "ordering": args.ordering or old_layout.get("ordering"),
@@ -179,7 +205,7 @@ def main(argv=None):
                              "target_bytes": layout.ROW_GROUP_TARGETS[t][1]}
                          for t in rewrite if layout.ROW_GROUP_TARGETS.get(t)},
         "repacked_from": old_version,
-    }
+    })
     files = manifest.get("files")
     if isinstance(files, dict):
         files.pop("metadata/shard_map.parquet", None)
