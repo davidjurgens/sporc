@@ -105,7 +105,7 @@ def _person_of(eid, label):
 
 
 def build_layout(root, *, turn_person_id=True, words=True,
-                 appearances=False, persons=True):
+                 appearances=False, persons=True, packed=False):
     meta = os.path.join(root, "metadata")
     os.makedirs(meta)
     pids = [P1, P2, P3]
@@ -189,7 +189,8 @@ def build_layout(root, *, turn_person_id=True, words=True,
             os.path.join(meta, "appearances.parquet"))
 
     # Trees. P1 and P2 share a part file, P3 has its own, so narrowing a part
-    # down to the podcasts asked for is exercised.
+    # down to the podcasts asked for is exercised. With packed=True, P1 and P2
+    # also share one row group, told apart by row_offset.
     shard = []
 
     def write_tree(tree, directory, per_podcast):
@@ -201,9 +202,17 @@ def build_layout(root, *, turn_person_id=True, words=True,
                 continue
             path = os.path.join(root, directory, part)
             with pq.ParquetWriter(path, tables[0][1].schema) as w:
+                if packed:
+                    w.write_table(pa.concat_tables([t for _p, t in tables]),
+                                  row_group_size=1 << 20)
+                    at = 0
+                    for p, t in tables:
+                        shard.append((p, tree, part, 0, t.num_rows, at))
+                        at += t.num_rows
+                    continue
                 for rg, (p, t) in enumerate(tables):
                     w.write_table(t)
-                    shard.append((p, tree, part, rg, t.num_rows))
+                    shard.append((p, tree, part, rg, t.num_rows, 0))
 
     by_pod = {}
     for eid, (pid, *_rest) in EPISODES.items():
@@ -247,8 +256,10 @@ def build_layout(root, *, turn_person_id=True, words=True,
     if words:
         write_tree("words", "turns/words", word_tables)
 
-    smap = pa.table({k: [r[i] for r in shard] for i, k in enumerate(
-        ("podcast_id", "tree", "part", "row_group", "num_rows"))})
+    keys = ("podcast_id", "tree", "part", "row_group", "num_rows")
+    if packed:
+        keys += ("row_offset",)
+    smap = pa.table({k: [r[i] for r in shard] for i, k in enumerate(keys)})
     with pq.ParquetWriter(os.path.join(meta, "shard_map.parquet"),
                           smap.schema) as w:
         for tree in sorted(set(smap.column("tree").to_pylist())):
@@ -261,9 +272,9 @@ def build_layout(root, *, turn_person_id=True, words=True,
     return root
 
 
-@pytest.fixture
-def layout(tmp_path):
-    return build_layout(str(tmp_path / "derived"))
+@pytest.fixture(params=[False, True], ids=["one-per-group", "packed"])
+def layout(tmp_path, request):
+    return build_layout(str(tmp_path / "derived"), packed=request.param)
 
 
 @pytest.fixture
@@ -384,9 +395,13 @@ class TestTurnExtras:
         assert ep.turns[3].get("attribution") == "name_match"
         assert ep.turns[1].person_id == "Guest Two"
 
-    def test_content_turns_drop_ads_and_intros(self, ds):
+    def test_content_turns_drop_intros_but_keep_inserted_ad(self, ds):
+        from sporc import NON_CONTENT_BLOCK_KINDS
         ep = ds.search_episodes(episode_ids=[E1])[0]
         assert [t.text for t in ep.content_turns()] == [
+            "eat more vegetables", "buy our sponsor", "and sleep well"]
+        assert [t.text for t in ep.content_turns(
+            NON_CONTENT_BLOCK_KINDS | {"inserted_ad"})] == [
             "eat more vegetables", "and sleep well"]
 
     def test_co_host_counts_as_host(self, ds):
@@ -716,3 +731,83 @@ class TestValidator:
                        path)
         r = _validate(layout)
         assert r.returncode == 1 and "episode_catalog" in r.stdout
+
+
+class TestPackedRowGroups:
+    """Several podcasts in one row group, told apart by ``row_offset``."""
+
+    @pytest.fixture
+    def packed(self, tmp_path):
+        return build_layout(str(tmp_path / "packed"), packed=True)
+
+    def test_each_podcast_reads_only_its_rows(self, packed):
+        ds = SPORCDataset(parquet_dir=packed, allow_downloads=False)
+        for pid in (P1, P2):
+            df = ds.turns_frame(["podcast_id"], podcast_ids=[pid])
+            assert set(df.podcast_id) == {pid}
+        assert [t.text for t in ds.get_episode(E3).turns] == [
+            t[1] for t in TURNS[E3]]
+
+    def test_validator_catches_a_wrong_offset(self, packed):
+        path = os.path.join(packed, "metadata", "shard_map.parquet")
+        t = pq.read_table(path).to_pydict()
+        i = next(i for i, (p, tree) in enumerate(zip(t["podcast_id"],
+                                                       t["tree"]))
+                 if p == P2 and tree == "turns_text")
+        t["row_offset"][i] -= 1
+        pq.write_table(pa.table(t), path)
+        r = _validate(packed)
+        assert r.returncode == 1 and "overlaps" in r.stdout
+
+
+class TestPeerReportFixes:
+    def test_id_index_persists_when_built_first(self, tmp_path, monkeypatch):
+        # Looking an episode up before anything groups the catalog used to
+        # leave the id index unsaved, so every process rebuilt it.
+        root = build_layout(str(tmp_path / "ix"))
+        monkeypatch.setenv("SPORC_CACHE_DIR", str(tmp_path / "cache"))
+        ds = SPORCDataset(parquet_dir=root, allow_downloads=False)
+        ds.turns_frame(["episode_id"], episode_ids=[E3])
+        saved = [f for _d, _s, fs in os.walk(tmp_path / "cache") for f in fs]
+        assert any(f.startswith("_episode_index.ids") for f in saved)
+
+    def test_add_speaker_columns_counts_co_hosts(self, ds):
+        df = ds.turns_frame(["episode_id", "speaker", "inferred_speaker_role"],
+                            episode_ids=[E4], speakers=True)
+        co = df[df.inferred_speaker_role == "co_host"]
+        assert len(co) and co.is_host.all()
+
+    def test_concordance_scan_stops_at_limit(self, ds, monkeypatch):
+        backend = ds._parquet_backend
+        seen = {}
+        real = backend._scan_turns
+
+        def spy(*a, **kw):
+            seen.update(kw)
+            return real(*a, **kw)
+
+        monkeypatch.setattr(backend, "_scan_turns", spy)
+        ds.concordance("sleep", limit=1)
+        assert seen.get("stop_after") == 1
+
+    def test_regex_is_case_sensitive_unless_asked(self, ds):
+        assert ds.search_turns("Eat", mode="regex") == []
+        assert ds.search_turns("(?i)Eat", mode="regex")
+
+    def test_subset_list_accepts_ids_of_another_shape(self, tmp_path):
+        root = build_layout(str(tmp_path / "odd"))
+        meta = os.path.join(root, "metadata")
+        for name in ("podcast_catalog", "episode_catalog", "category_index",
+                     "hostname_index", "shard_map", "speakers",
+                     "person_shows", "speaker_embeddings"):
+            path = os.path.join(meta, f"{name}.parquet")
+            t = pq.read_table(path)
+            if "podcast_id" in t.column_names:
+                col = pc.replace_substring(t.column("podcast_id"), P3,
+                                           "pi12345")
+                t = t.set_column(t.column_names.index("podcast_id"),
+                                 "podcast_id", col)
+                pq.write_table(t, path)
+        ds = SPORCDataset(parquet_dir=root, allow_downloads=False,
+                          subset=["pi12345"])
+        assert [p.podcast_id for p in ds.search_podcasts()] == ["pi12345"]

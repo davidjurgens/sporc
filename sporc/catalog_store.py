@@ -108,7 +108,11 @@ def resolve_cache_dir(meta_dir: str) -> Optional[str]:
         return None
     if not os.access(fallback, os.W_OK):
         return None
-    logger.info("%s is read-only; caching catalogs in %s", meta_dir, fallback)
+    if forced:
+        logger.info("SPORC_CACHE_DIR is set; caching catalogs in %s", fallback)
+    else:
+        logger.info("%s is read-only; caching catalogs in %s", meta_dir,
+                    fallback)
     return fallback
 
 
@@ -299,11 +303,28 @@ class KeyIndex:
                             dtype=np.int64)
         if not len(self._sorted) or not keys:
             return np.full(len(keys), -1, dtype=np.int64)
+        self._maybe_load_for(len(keys))
         enc, too_long = self._encode(keys)
         pos = np.searchsorted(self._sorted, enc, side="left")
         pos = np.minimum(pos, len(self._sorted) - 1)
         hit = (self._sorted[pos] == enc) & ~too_long
         return np.where(hit, np.asarray(self._order)[pos], -1).astype(np.int64)
+
+    def _maybe_load_for(self, n_keys: int) -> None:
+        """
+        Read the arrays into memory when a lookup would fault in much of them.
+
+        Each key's binary search touches about 20 pages of the memory map at
+        random. On local disk that is cheap; on NFS, where the cache usually
+        lives, a thousand keys cost seconds of page faults where reading the
+        whole array once costs a fraction of one. Small lookups keep the map.
+        """
+        if not isinstance(self._sorted, np.memmap):
+            return
+        if n_keys * 20 * 4096 < self._sorted.nbytes // 4:
+            return
+        self._sorted = np.array(self._sorted)
+        self._order = np.array(self._order)
 
     def rows_for(self, key: str) -> np.ndarray:
         """Every row holding *key*, in row order."""
@@ -445,9 +466,14 @@ class EpisodeCatalog:
 
     def build_indexes(self) -> None:
         """Compute every derived array now and persist them."""
-        self._ensure_grouping()
-        self._ensure_id_index()
-        self._save_derived()
+        if self._derived_prefix() is None:
+            self._ensure_grouping()
+            self._ensure_id_index()
+            return
+        self._load_derived()
+        if (self._codes is None or self._offsets is None
+                or self._id_index is None):
+            self._persist()
 
     # -- podcast grouping ---------------------------------------------------
 
@@ -455,6 +481,10 @@ class EpisodeCatalog:
         self._load_derived()
         if self._codes is not None and self._offsets is not None:
             return
+        self._build_grouping()
+        self._persist()
+
+    def _build_grouping(self) -> None:
         pids = self.table.column("podcast_id")
         value_set = pa.array(self._podcast_ids, type=pa.string())
         idx = pc.index_in(pids, value_set=value_set)
@@ -462,10 +492,22 @@ class EpisodeCatalog:
         self._codes = codes
         self._rows_by_podcast, self._offsets = group_rows(
             codes, len(self._podcast_ids))
-        if self._id_index is not None or self._derived_prefix() is None:
+
+    def _persist(self) -> None:
+        """
+        Write the grouping and the id index, building whichever is missing.
+
+        They share one stamp, so they are saved together. Whichever a session
+        happens to need first triggers this; before, building the id index
+        first left both unsaved and every process rebuilt it, which at five
+        million episodes is half a minute.
+        """
+        if self._derived_prefix() is None:
             return
-        # Persist together with the id index so the stamp covers both.
-        self._ensure_id_index()
+        if self._codes is None or self._offsets is None:
+            self._build_grouping()
+        if self._id_index is None:
+            self._id_index = KeyIndex.build(self.table.column("episode_id"))
         self._save_derived()
 
     @property
@@ -503,6 +545,7 @@ class EpisodeCatalog:
             self._load_derived()
         if self._id_index is None:
             self._id_index = KeyIndex.build(self.table.column("episode_id"))
+            self._persist()
         return self._id_index
 
     def row_of(self, episode_id: str) -> Optional[int]:

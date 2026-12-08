@@ -78,12 +78,18 @@ HOST_ROLES = frozenset({"host", "co_host", "co-host", "cohost"})
 #: Role values that count as a guest.
 GUEST_ROLES = frozenset({"guest"})
 
-#: ``block_kind`` values that are not the conversation itself: inserted
-#: adverts, a show's recorded intro and outro, and ASR loops (the recogniser
-#: repeating a phrase it is stuck on). ``Episode.content_turns()`` leaves these
-#: out. Only datasets that carry a ``block_kind`` column have them.
-NON_CONTENT_BLOCK_KINDS = frozenset({"inserted_ad", "show_intro", "show_outro",
-                                     "asr_loop"})
+#: ``block_kind`` values that are not the conversation itself: a show's
+#: recorded intro and outro, and ASR loops (the recogniser repeating a phrase
+#: it is stuck on). ``Episode.content_turns()`` leaves these out. Only datasets
+#: that carry a ``block_kind`` column have them.
+#:
+#: ``inserted_ad`` is deliberately not here. The builder that writes it marks
+#: any block whose wording recurs in another episode of the same show, which
+#: catches re-released and "best of" interviews along with the adverts; of 24
+#: such turns sampled from one corpus, one was an advert and about 19 were
+#: ordinary conversation. To drop it anyway:
+#: ``content_turns(NON_CONTENT_BLOCK_KINDS | {"inserted_ad"})``.
+NON_CONTENT_BLOCK_KINDS = frozenset({"show_intro", "show_outro", "asr_loop"})
 
 
 # Apple Podcasts Categories

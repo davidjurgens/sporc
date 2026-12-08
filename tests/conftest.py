@@ -519,7 +519,7 @@ def mock_parquet_backend(sample_speaker_index_df, sample_episode_metrics_df):
     backend._parquet_file_cache = OrderedDict()
     backend.load_audio_features = False
     backend._turn_group_cache = OrderedDict()
-    backend._episode_row_index = {}
+    backend._episode_cache_bytes = 0
     backend._layers = {}
     backend._tree_schemas = {}
     backend._person_tables = {}

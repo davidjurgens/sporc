@@ -1,5 +1,74 @@
 # Changelog
 
+## 1.4.0
+
+Fixes and speedups from running sporc on a 5-million-episode derived corpus
+(355K podcasts, most of them with a handful of episodes).
+
+**Behaviour change: `inserted_ad` turns are content again.**
+`NON_CONTENT_BLOCK_KINDS`, which `Episode.content_turns()` drops, no longer
+includes `inserted_ad`. The one builder that writes that value sets it on any
+block whose wording recurs in another episode of the same show. That catches
+re-released and "best of" interviews along with adverts: of 24 such turns
+sampled from that corpus, one was an advert and about 19 were ordinary
+conversation. To drop them anyway,
+pass `content_turns(NON_CONTENT_BLOCK_KINDS | {"inserted_ad"})`.
+
+**Packed row groups.** The shard map may now carry a `row_offset` column, so a
+dataset can put several podcasts in one row group instead of giving each its
+own. At hundreds of thousands of small podcasts that matters more than
+anything else here: a Parquet footer has an entry per row group per column,
+and every reader decodes all of it to open the file. An episodes part with
+5,479 one-podcast row groups has a 57 MB footer that takes about two seconds
+to decode; packed into groups of up to 512 rows, the same part has a 1.3 MB
+footer that decodes in 0.09 seconds, and the file is 40% smaller.
+`docs/custom-datasets.md` has the format and measured sizes, and
+`scripts/validate_layout.py` checks packed maps, including that each
+podcast's rows hold only its own `podcast_id`. Datasets without the column
+read as before; packed datasets need this version.
+
+**Faster reads of some podcasts or episodes.** A tree read for part of a part
+file (`turns_frame(episode_ids=...)`, `transcripts_frame`, `person_turns` and
+the rest) now reads the mapped row groups directly, instead of a dataset scan
+that tested an `isin` filter against every row group's statistics. On the
+5M-episode corpus, turns for 1,000 random episodes went from 53 seconds to 23.
+
+**The episode id index is kept between sessions.** When an episode lookup came
+before anything that grouped the catalog, the id index was built but never
+saved, so every new process rebuilt it: about 25 seconds at five million
+episodes. Lookups of many ids also read the index into memory instead of
+faulting in pages of the memory map one binary search at a time, which on NFS
+took 3.5 seconds for a thousand ids and now takes a quarter of one.
+
+**Episode objects.** Partitions are cached as Arrow, bounded by size as well
+as count, and building one `Episode` converts one row rather than the whole
+podcast's, transcripts included. `search_episodes()` and `get_all_episodes()`
+build objects in file order and return them in the order asked for, so a
+random sample no longer re-opens part files as it goes.
+
+**Search without the index.** A corpus-wide `exact` or `regex` search, and
+`concordance()`, run through DuckDB when it is installed. `concordance()`
+stops scanning once it has `limit` hits; it used to scan everything and then
+cut the list. On the 5M-episode corpus, a regex search with `limit=1000` took
+70 seconds where it had taken 468, and `concordance(limit=100)` 24 where it
+had taken 524.
+
+**Fixes.**
+
+- `add_speaker_columns()` counts co-hosts as hosts, as `Turn.is_host` does.
+- `scripts/validate_layout.py` decodes each footer once instead of three
+  times: 1,019 seconds on the 5M-episode corpus became 417.
+- A list given to `subset=` accepts podcast ids of any shape. Entries were
+  sorted into ids and titles by whether they looked like SPoRC's 12-character
+  hex ids, so a derived dataset's `pi12345` was looked up as a title.
+- `episodes_frame`'s `**criteria` and `person_turns`' `person_ids` are
+  annotated, which `mkdocs build --strict` needed.
+
+**Documentation.** `regex` search is case-sensitive, as in DuckDB and Python,
+while `exact` is not; start a pattern with `(?i)` to ignore case. The loading
+guide says how to check Arrow's thread count, which follows `OMP_NUM_THREADS`
+and is 1 on many shared machines. The layout guide covers `NO_INFERRED_ROLE`.
+
 ## 1.3.1
 
 Faster startup. The podcast title, category and hostname maps now sit in a

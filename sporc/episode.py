@@ -623,10 +623,12 @@ class Episode:
         """
         Turns that are part of the conversation.
 
-        Drops turns whose ``block_kind`` is in *exclude_block_kinds* -- inserted
-        adverts, recorded intros and outros, ASR loops. On a dataset without a
-        ``block_kind`` column every turn is kept, since nothing marks any of
-        them as something else.
+        Drops turns whose ``block_kind`` is in *exclude_block_kinds*: by
+        default recorded intros and outros and ASR loops. ``inserted_ad`` is
+        kept unless you add it, because the label also covers interviews a
+        show re-released; see :data:`sporc.constants.NON_CONTENT_BLOCK_KINDS`.
+        On a dataset without a ``block_kind`` column every turn is kept, since
+        nothing marks any of them as something else.
         """
         self._require_turns()
         excluded = frozenset(exclude_block_kinds)

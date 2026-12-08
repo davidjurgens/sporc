@@ -265,6 +265,10 @@ lines = sporc.concordance("pandemic", context_words=8, limit=25)
 also read the turn-text database. Pass `include_turn_text=True` if you rely on
 them heavily.
 
+`exact` ignores case and `regex` does not, so `"ivermectin"` as a regex misses
+"Ivermectin" at the start of a sentence. Start the pattern with `(?i)` to
+ignore case: `search_turns("(?i)ivermectin", mode="regex")`.
+
 ## Sampling results
 
 `max_episodes` caps the result count; `sampling_mode` controls how the cap is

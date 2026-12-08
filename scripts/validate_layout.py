@@ -10,8 +10,9 @@ cannot check cheaply at load time:
 - every id that refers to another table resolves (episodes to podcasts, turns
   to episodes, speakers to persons, ...);
 - the shard map is right: every entry names a part file and row group that
-  exist, the row counts match, each row group holds exactly one podcast, and
-  no row group is left unmapped;
+  exist, the podcasts mapped into a row group neither overlap nor run past
+  its end, each holds only its own podcast's rows, and no row group is left
+  unmapped;
 - the optional person layer is consistent: unique person ids, no dangling
   references, and no person scoped to one show appearing on two;
 - manifest.json lists every metadata file.
@@ -142,6 +143,8 @@ def check_catalogs(root, report):
         if not _check_columns(report, name, cols, required):
             continue
         read = list(required)
+        if name == "shard_map" and "row_offset" in cols:
+            read.append("row_offset")
         tables[name] = pq.read_table(path, columns=read)
 
     pods = tables.get("podcast_catalog")
@@ -169,7 +172,11 @@ def check_catalogs(root, report):
     return tables
 
 
-def check_shard_map(root, report, tables):
+def check_shard_map(root, report, tables, scan=None):
+    """
+    Check the shard map against the part files. With *scan* (a dict), also
+    read each part's id columns into it while the file is open.
+    """
     smap = tables.get("shard_map")
     if smap is None:
         return {}
@@ -188,16 +195,20 @@ def check_shard_map(root, report, tables):
     by_part = defaultdict(list)
     for row in smap.to_pylist():
         if row["tree"] in TREE_DIRS:
+            if row.get("row_offset") is None:
+                row["row_offset"] = 0
             by_part[(row["tree"], row["part"])].append(row)
 
     trees_seen = sorted({t for t, _ in by_part})
     for tree in trees_seen:
+        t0 = time.time()
         parts = sorted(p for t, p in by_part if t == tree)
         directory = os.path.join(root, TREE_DIRS[tree])
         on_disk = {f for f in os.listdir(directory)
                    if f.endswith(".parquet")} if os.path.isdir(directory) else set()
         errors = 0
         schemas = {}
+        n_groups = 0
         for part in parts:
             path = os.path.join(directory, part)
             if part not in on_disk:
@@ -205,11 +216,15 @@ def check_shard_map(root, report, tables):
                              "is in the shard map but not on disk")
                 errors += 1
                 continue
-            meta = pq.ParquetFile(path).metadata
-            schema = pq.read_schema(path)
+            # One footer parse per part. At thousands of row groups a footer
+            # takes seconds to decode, so it is not opened again for the
+            # schema or the id scan.
+            pf = pq.ParquetFile(path)
+            meta = pf.metadata
+            schema = pf.schema_arrow
             schemas[part] = schema
             pid_col = schema.get_field_index("podcast_id")
-            mapped = set()
+            runs = defaultdict(list)
             for row in by_part[(tree, part)]:
                 rg = row["row_group"]
                 if rg >= meta.num_row_groups:
@@ -217,31 +232,19 @@ def check_shard_map(root, report, tables):
                                  f"{rg} (podcast {row['podcast_id']})")
                     errors += 1
                     continue
-                if rg in mapped:
-                    report.error(f"shard_map[{tree}]", f"{part} row group {rg} "
-                                 "is mapped to more than one podcast")
-                    errors += 1
-                mapped.add(rg)
-                n = meta.row_group(rg).num_rows
-                if n != row["num_rows"]:
-                    report.error(f"shard_map[{tree}]", f"{part} row group {rg}: "
-                                 f"map says {row['num_rows']:,} rows, file has "
-                                 f"{n:,}")
-                    errors += 1
-                if pid_col >= 0:
-                    stats = meta.row_group(rg).column(pid_col).statistics
-                    if stats is not None and stats.has_min_max and not (
-                            stats.min == stats.max == row["podcast_id"]):
-                        report.error(f"shard_map[{tree}]", f"{part} row group "
-                                     f"{rg} holds podcast_id {stats.min!r}.."
-                                     f"{stats.max!r}, map says "
-                                     f"{row['podcast_id']!r}")
-                        errors += 1
-            unmapped = meta.num_row_groups - len(mapped)
+                runs[rg].append((row["row_offset"], row["num_rows"],
+                                 row["podcast_id"]))
+            n_groups += len(runs)
+            for rg, rs in runs.items():
+                errors += _check_runs(report, tree, part, rg, sorted(rs),
+                                      meta.row_group(rg), pid_col)
+            unmapped = meta.num_row_groups - len(runs)
             if unmapped:
                 report.warn(f"shard_map[{tree}]", f"{part}: {unmapped} row "
                             "group(s) not in the shard map; their rows are "
                             "unreachable")
+            if scan is not None:
+                errors += _scan_part(report, tree, part, pf, runs, scan)
         stray = on_disk - set(parts)
         if stray:
             report.warn(f"shard_map[{tree}]", f"{len(stray)} part file(s) on "
@@ -258,51 +261,121 @@ def check_shard_map(root, report, tables):
                             f"different schema from {parts[0]}, e.g. "
                             f"{_sample(differing, 3)}")
         if not errors:
+            n_pods = sum(len(by_part[(tree, p)]) for p in parts)
+            shape = ("one row group each" if n_groups == n_pods
+                     else f"packed into {n_groups:,} row groups")
             report.ok(f"shard_map[{tree}]", f"{len(parts)} part(s), "
-                      f"{sum(len(by_part[(tree, p)]) for p in parts):,} "
-                      "podcasts, one row group each")
+                      f"{n_pods:,} podcasts, {shape} "
+                      f"({time.time() - t0:.0f}s)")
     return {t: sorted(p for tt, p in by_part if tt == t) for t in trees_seen}
 
 
-def _tree_ids(root, tree, parts, column):
-    """Distinct values of *column* across a tree, one part at a time."""
-    out = set()
-    for part in parts:
-        path = os.path.join(root, TREE_DIRS[tree], part)
-        if column not in pq.read_schema(path).names:
-            return None
-        col = pq.read_table(path, columns=[column]).column(column)
-        out.update(pc.unique(col.drop_null()).to_pylist())
-    return out
+def _check_runs(report, tree, part, rg, runs, group, pid_col):
+    """
+    Check the podcasts mapped into one row group against its metadata.
+
+    *runs* is ``(row_offset, num_rows, podcast_id)`` sorted by offset. They
+    must not overlap or run past the end of the group. Rows they leave out are
+    unreachable, which is worth a warning but breaks nothing.
+    """
+    where = f"{part} row group {rg}"
+    errors = 0
+    at = 0
+    for off, n, pid in runs:
+        if off < at:
+            report.error(f"shard_map[{tree}]", f"{where}: podcast {pid!r} at "
+                         f"row {off:,} overlaps the podcast before it")
+            errors += 1
+        at = max(at, off + n)
+    covered = sum(n for _o, n, _p in runs)
+    if at > group.num_rows:
+        report.error(f"shard_map[{tree}]", f"{where}: map says {at:,} rows, "
+                     f"file has {group.num_rows:,}")
+        errors += 1
+    elif covered < group.num_rows:
+        report.warn(f"shard_map[{tree}]", f"{where}: "
+                    f"{group.num_rows - covered:,} row(s) not covered by the "
+                    "shard map are unreachable")
+    if pid_col >= 0:
+        stats = group.column(pid_col).statistics
+        if stats is not None and stats.has_min_max:
+            pids = [p for _o, _n, p in runs]
+            if len(runs) == 1 and not (stats.min == stats.max == pids[0]):
+                report.error(f"shard_map[{tree}]", f"{where} holds podcast_id "
+                             f"{stats.min!r}..{stats.max!r}, map says "
+                             f"{pids[0]!r}")
+                errors += 1
+            elif len(runs) > 1 and not (stats.min <= min(pids)
+                                        and max(pids) <= stats.max):
+                report.error(f"shard_map[{tree}]", f"{where} holds podcast_id "
+                             f"{stats.min!r}..{stats.max!r}, outside the "
+                             f"mapped {min(pids)!r}..{max(pids)!r}")
+                errors += 1
+    return errors
 
 
-def check_trees(root, report, tables, parts_by_tree, quick):
+def _scan_part(report, tree, part, pf, runs, scan):
+    """
+    Read a part's id columns once: collect the ids for the reference checks
+    and, where row groups are shared, check every row belongs to the podcast
+    the shard map puts there.
+    """
+    names = pf.schema_arrow.names
+    cols = [c for c in ("episode_id", "podcast_id", "person_id")
+            if c in names and (c != "person_id" or tree == "turns_text")]
+    if not cols:
+        return 0
+    table = pf.read(columns=cols)
+    for c in cols:
+        if c != "podcast_id":
+            scan.setdefault(tree, {}).setdefault(c, set()).update(
+                pc.unique(table.column(c).drop_null()).to_pylist())
+
+    shared = {rg: rs for rg, rs in runs.items() if len(rs) > 1}
+    if not shared or "podcast_id" not in cols:
+        return 0
+    meta = pf.metadata
+    base, at = [], 0
+    for g in range(meta.num_row_groups):
+        base.append(at)
+        at += meta.row_group(g).num_rows
+    enc = pc.dictionary_encode(table.column("podcast_id")).combine_chunks()
+    actual = enc.indices.to_numpy(zero_copy_only=False)
+    code = {v: i for i, v in enumerate(enc.dictionary.to_pylist())}
+    bad = []
+    for rg, rs in shared.items():
+        for off, n, pid in rs:
+            lo = base[rg] + off
+            if pid not in code or (actual[lo:lo + n] != code[pid]).any():
+                bad.append(pid)
+    if bad:
+        report.error(f"shard_map[{tree}]", f"{part}: {len(bad):,} podcast(s) "
+                     "whose mapped rows hold another podcast_id, e.g. "
+                     f"{_sample(bad)}")
+        return 1
+    return 0
+
+
+def check_trees(root, report, tables, scan, quick):
     eps = tables.get("episode_catalog")
     if eps is None or quick:
-        return {}
+        return
     known = _ids(eps, "episode_id")
-    seen = {}
     for tree in ("episodes", "turns_text", "acoustics", "turns_metrics",
                  "words"):
-        parts = parts_by_tree.get(tree)
-        if not parts:
-            continue
-        t0 = time.time()
-        ids = _tree_ids(root, tree, parts, "episode_id")
+        ids = scan.get(tree, {}).get("episode_id")
         if ids is None:
             continue
-        seen[tree] = ids
         dangling = ids - known
         if dangling:
             report.error(f"tree[{tree}]", f"{len(dangling):,} episode_id(s) not "
                          f"in episode_catalog, e.g. {_sample(dangling)}")
         else:
             report.ok(f"tree[{tree}]", f"{len(ids):,} episodes, all in the "
-                      f"catalog ({time.time() - t0:.0f}s)")
-    return seen
+                      "catalog")
 
 
-def check_person_layer(root, report, tables, parts_by_tree, quick):
+def check_person_layer(root, report, tables, scan, quick):
     meta = os.path.join(root, "metadata")
     layer = {}
     for name, required in PERSON_LAYER.items():
@@ -409,9 +482,8 @@ def check_person_layer(root, report, tables, parts_by_tree, quick):
                           "each on one podcast")
 
     # turns/text.person_id, when present, must resolve too.
-    parts = parts_by_tree.get("turns_text")
-    if parts and person_ids is not None and not quick:
-        ids = _tree_ids(root, "turns_text", parts, "person_id")
+    if person_ids is not None and not quick:
+        ids = scan.get("turns_text", {}).get("person_id")
         if ids is not None:
             dangling = ids - person_ids
             if dangling:
@@ -461,9 +533,10 @@ def main(argv=None):
     t0 = time.time()
     report = Report()
     tables = check_catalogs(root, report)
-    parts_by_tree = check_shard_map(root, report, tables)
-    check_trees(root, report, tables, parts_by_tree, args.quick)
-    check_person_layer(root, report, tables, parts_by_tree, args.quick)
+    scan = None if args.quick else {}
+    check_shard_map(root, report, tables, scan)
+    check_trees(root, report, tables, scan or {}, args.quick)
+    check_person_layer(root, report, tables, scan or {}, args.quick)
     check_manifest(root, report)
 
     n_err = sum(i["level"] == "ERROR" for i in report.items)

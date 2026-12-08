@@ -49,10 +49,13 @@ _CACHE_VERSION = 5
 _INDEXED_CATALOGS = ("podcast_catalog.parquet", "episode_catalog.parquet",
                      "category_index.parquet", "hostname_index.parquet")
 
-# Podcast episode-partitions held in memory. Small, because the partitions carry
-# full transcripts; enough, because access is podcast-ordered -- iterating a
-# podcast's episodes only needs its own partition resident.
-_EPISODE_PARTITION_CACHE_SIZE = 8
+# Podcast episode-partitions held in memory, as Arrow tables. Bounded by count
+# and by size, whichever binds first, because the partitions carry full
+# transcripts: a large show's run to tens of megabytes, a small one's to a few
+# kilobytes, and a count alone either thrashes on small shows or holds far too
+# much of large ones.
+_EPISODE_PARTITION_CACHE_SIZE = 64
+_EPISODE_PARTITION_CACHE_BYTES = 256 << 20
 
 # Row groups held in memory, keyed on (tree, podcast_id). Without this, reading
 # a podcast's episodes re-read its turns and its acoustics once per episode --
@@ -206,15 +209,14 @@ class ParquetBackend(PersonMixin):
         # Resolves per-podcast partitions. A HubDataSource fetches them on
         # demand; the default reads whatever is already on disk.
         self._source = source if source is not None else LocalDataSource(data_dir)
-        # podcast_id -> parsed episode rows; see _read_podcast_episodes_partition.
-        self._episode_partition_cache: "OrderedDict[str, List[Dict[str, Any]]]" = \
-            OrderedDict()
-        # (tree, podcast_id) -> row group; see _read_tree.
+        # podcast_id -> (Arrow rows, {episode_id: row}); see _episode_partition.
+        self._episode_partition_cache: "OrderedDict[str, Any]" = OrderedDict()
+        self._episode_cache_bytes = 0
+        # (tree, part, row_group) -> (row group, {podcast_id: slice});
+        # see _read_tree.
         self._tree_cache: "OrderedDict[Any, Any]" = OrderedDict()
         # path -> open pq.ParquetFile handle; see _open_parquet.
         self._parquet_file_cache: "OrderedDict[str, Any]" = OrderedDict()
-        # podcast_id -> {episode_id: partition row}, evicted with the cache above.
-        self._episode_row_index: Dict[str, Dict[str, Any]] = {}
         # (tree, podcast_id) -> {episode_id: row positions}; see _episode_rows_in.
         self._turn_group_cache: "OrderedDict[Any, Any]" = OrderedDict()
 
@@ -750,8 +752,9 @@ class ParquetBackend(PersonMixin):
         """
         Read one podcast's rows from *tree*, or None if it has none there.
 
-        Each podcast occupies exactly one row group, so this reads that group
-        rather than the whole part file. A full read fetches the part in full on
+        A podcast's rows sit in one row group, alone or in a contiguous run
+        beside other podcasts', so this reads that group rather than the whole
+        part file and slices the podcast out of it. A full read fetches the part in full on
         first touch and it stays in the local cache, which means the next
         podcast in the same file costs nothing -- and neighbouring podcasts
         share a file because the parts are ordered by category. A column-
@@ -774,12 +777,14 @@ class ParquetBackend(PersonMixin):
         # them, parsed, and holding the row group here as well would keep every
         # transcript in memory twice over the largest tree in the corpus.
         cacheable = columns is None and tree != "episodes"
-        key = (tree, podcast_id)
+        # Keyed on the row group, not the podcast, so the podcasts packed into
+        # one group share a single read.
+        key = (tree, loc.part, loc.row_group)
         if cacheable:
             hit = self._tree_cache.get(key)
             if hit is not None:
                 self._tree_cache.move_to_end(key)
-                return hit
+                return self._cached_slice(hit, podcast_id, loc)
 
         # Only projections range-read, and only when the part isn't already
         # local: a full read still wants the whole part on disk and cached, and
@@ -799,10 +804,32 @@ class ParquetBackend(PersonMixin):
             return None
 
         if cacheable:
-            self._tree_cache[key] = table
+            entry = (table, {})
+            self._tree_cache[key] = entry
             while len(self._tree_cache) > _TREE_CACHE_SIZE:
                 self._tree_cache.popitem(last=False)
-        return table
+            return self._cached_slice(entry, podcast_id, loc)
+        return self._podcast_slice(table, loc)
+
+    def _cached_slice(self, entry, podcast_id: str, loc):
+        """
+        A podcast's slice of a cached row group, the same object every time.
+
+        :meth:`_episode_rows_in` keys its per-episode index on the identity of
+        the table it was handed, so a fresh slice per call would rebuild it.
+        """
+        table, slices = entry
+        got = slices.get(podcast_id)
+        if got is None:
+            got = slices[podcast_id] = self._podcast_slice(table, loc)
+        return got
+
+    @staticmethod
+    def _podcast_slice(table, loc):
+        """One podcast's rows out of its row group: zero-copy, often all of it."""
+        if loc.row_offset == 0 and table.num_rows == loc.num_rows:
+            return table
+        return table.slice(loc.row_offset, loc.num_rows)
 
     def _episode_rows_in(self, tree: str, podcast_id: str, table
                          ) -> Dict[str, np.ndarray]:
@@ -1007,12 +1034,13 @@ class ParquetBackend(PersonMixin):
     def _covers_parts(self, tree: str, parts: List[str],
                       podcast_ids: List[str]) -> bool:
         """Whether *podcast_ids* is every podcast living in *parts*."""
-        wanted = set(podcast_ids)
+        smap = self.shard_map
+        entries = smap.entries(tree)
         part_set = set(parts)
-        for pid, loc in self.shard_map.items(tree):
-            if loc.part in part_set and pid not in wanted:
-                return False
-        return True
+        found = sum(1 for pid in set(podcast_ids)
+                    if pid in entries and entries[pid][0] in part_set)
+        per_part = smap.podcasts_per_part(tree)
+        return found == sum(per_part.get(p, 0) for p in part_set)
 
     def tree_schema(self, tree: str) -> Optional[pa.Schema]:
         """
@@ -1062,15 +1090,15 @@ class ParquetBackend(PersonMixin):
                   podcast_ids: Optional[Iterable[str]] = None,
                   columns: Optional[List[str]] = None,
                   parts: Optional[List[str]] = None,
-                  filter: Any = None):
+                  filter: Any = None,
+                  filter_columns: Optional[List[str]] = None):
         """
         Read many podcasts' rows from *tree* as one Arrow table.
 
-        Uses ``pyarrow.dataset`` so the column projection and the podcast filter
-        are pushed into the scan: rows belonging to other podcasts in the same
-        part file are never materialized. Reading each part with
-        ``pq.read_table`` and filtering afterwards gives the same answer and
-        measured about 2.5x slower.
+        A read of whole parts goes through ``pyarrow.dataset``, which decodes
+        several files at once. A read of some of the podcasts in them goes to
+        their row groups directly, using the shard map, so rows belonging to
+        other podcasts are not decoded.
 
         Args:
             tree: One of the names in :data:`sporc.shard_map.TREE_DIRS`.
@@ -1080,6 +1108,9 @@ class ParquetBackend(PersonMixin):
                 the podcast filter still applies.
             filter: A ``pyarrow.dataset`` expression to push into the scan as
                 well, such as one built by :func:`sporc.filters.to_expression`.
+            filter_columns: The columns *filter* reads. Giving them lets a
+                read of a few podcasts go straight to their row groups even
+                when *columns* leaves the filter's columns out.
 
         Returns:
             An Arrow table, empty (with the right schema, if it could be
@@ -1099,20 +1130,87 @@ class ParquetBackend(PersonMixin):
         if not paths:
             return pa.table({})
 
-        dset = pads.dataset(paths, format="parquet")
-
-        # Skip the filter when the requested set is every podcast in these
-        # parts. An isin over 200,000 values is not free, and the whole-corpus
-        # case is exactly when it would be largest and least useful.
-        filt = None
+        # When only some of the podcasts in these parts are wanted, read their
+        # row groups straight from the shard map. A dataset scan with an isin
+        # filter gets the same rows, but it tests the filter against every row
+        # group's statistics first, and at a few thousand row groups per part
+        # that costs more than the reading.
         from . import schema
-        if tree in schema.TREE_HAS_PODCAST_ID and not self._covers_parts(
-                tree, wanted_parts, ids):
-            filt = pads.field("podcast_id").isin(ids)
-        if filter is not None:
-            filt = filter if filt is None else (filt & filter)
+        covered = self._covers_parts(tree, wanted_parts, ids)
+        if not covered and (filter is None or filter_columns is not None):
+            return self._read_mapped_groups(
+                tree, ids, wanted_parts, columns, filter, filter_columns)
 
+        dset = pads.dataset(paths, format="parquet")
+        filt = filter
+        if not covered and tree in schema.TREE_HAS_PODCAST_ID:
+            e = pads.field("podcast_id").isin(ids)
+            filt = e if filt is None else (e & filt)
         return dset.to_table(columns=columns, filter=filt)
+
+    def _read_mapped_groups(self, tree: str, ids: List[str], parts: List[str],
+                            columns: Optional[List[str]], filt: Any,
+                            filter_columns: Optional[List[str]]):
+        """
+        The rows of *ids* in *tree*, read by row group from the shard map.
+
+        Each part's footer is parsed once (the handle is cached) and only the
+        mapped row groups are decoded. Podcasts that share a row group with
+        others are sliced out of it, so no other podcast's rows come back.
+        """
+        smap = self.shard_map
+        entries = smap.entries(tree)
+        part_set = set(parts)
+        by_part: Dict[str, list] = {}
+        for pid in ids:
+            e = entries.get(pid)
+            if e is not None and e[0] in part_set:
+                by_part.setdefault(e[0], []).append(e)
+
+        read_cols = columns
+        if read_cols is not None and filt is not None and filter_columns:
+            read_cols = list(dict.fromkeys(list(read_cols) + list(filter_columns)))
+
+        tables = []
+        for part in sorted(by_part):
+            path = self._source.path(smap.relpath(tree, part))
+            if path is None:
+                continue
+            pf = self._open_parquet(path)
+            names = pf.schema_arrow.names
+            cols = (None if read_cols is None
+                    else [c for c in read_cols if c in names])
+            locs = by_part[part]
+            groups = sorted({e[1] for e in locs})
+            table = pf.read_row_groups(groups, columns=cols, use_threads=True)
+
+            # Row positions of each group within the table just read.
+            meta = pf.metadata
+            base, at = {}, 0
+            for g in groups:
+                base[g] = at
+                at += meta.row_group(g).num_rows
+            whole = all((e[3] if len(e) > 3 else 0) == 0
+                        and e[2] == meta.row_group(e[1]).num_rows
+                        for e in locs)
+            if not whole:
+                ranges = sorted((base[e[1]] + (e[3] if len(e) > 3 else 0), e[2])
+                                for e in locs)
+                take = np.concatenate([np.arange(lo, lo + n, dtype=np.int64)
+                                       for lo, n in ranges])
+                table = table.take(pa.array(take))
+            if filt is not None:
+                table = table.filter(filt)
+            if read_cols is not columns and columns is not None:
+                table = table.select([c for c in columns
+                                      if c in table.column_names])
+            tables.append(table)
+
+        if not tables:
+            return pa.table({})
+        if len(tables) == 1:
+            return tables[0]
+        return pa.concat_tables(tables, promote_options="default")
 
     def has_podcast(self, podcast_id: str) -> bool:
         """Whether *podcast_id* is in the catalog."""
@@ -1463,6 +1561,24 @@ class ParquetBackend(PersonMixin):
             eids = cat.take(part, ["episode_id"]).column(0)
             yield from zip(cat.podcast_ids_at(part),
                            eids.to_numpy(zero_copy_only=False).tolist())
+
+    def reading_order(self, keys) -> List[int]:
+        """
+        Positions of ``(podcast_id, episode_id)`` *keys*, sorted by where the
+        episodes tree keeps each podcast: part file, then row group. Keys of
+        podcasts the tree does not hold go last, in their original order.
+        """
+        try:
+            entries = self.shard_map.entries("episodes")
+        except DatasetAccessError:
+            return list(range(len(keys)))
+        last = ("\uffff", 0)
+
+        def where(i):
+            e = entries.get(keys[i][0])
+            return (e[0], e[1]) if e is not None else last
+
+        return sorted(range(len(keys)), key=where)
 
     def search_episodes(self, *, max_results: Optional[int] = None,
                         sampling_mode: str = "first",
@@ -1869,8 +1985,7 @@ class ParquetBackend(PersonMixin):
         include_turns: bool = False,
     ) -> Episode:
         """Construct a single ``Episode`` object."""
-        self._read_podcast_episodes_partition(podcast_id)
-        erow = self._episode_row_index.get(podcast_id, {}).get(episode_id)
+        erow = self._episode_row(podcast_id, episode_id)
         if erow is None:
             raise NotFoundError(
                 f"Episode '{episode_id}' not found in podcast '{podcast_id}'")
@@ -1897,51 +2012,89 @@ class ParquetBackend(PersonMixin):
     def _episode_row_to_dict(self, idx: int) -> Dict[str, Any]:
         return self.episode_catalog.row(idx)
 
-    def _read_podcast_episodes_partition(self, podcast_id: str) -> List[Dict[str, Any]]:
+    def _episode_partition(self, podcast_id: str):
         """
-        Read the per-podcast episode partition file (includes transcripts).
+        One podcast's rows of the episodes tree as ``(table, row_of_episode)``,
+        or None when the tree has none.
 
-        Cached, because the natural access pattern hammers it: building each of
-        a podcast's episodes needs the same partition, so iterating a podcast's
-        N episodes would otherwise parse it N times. Iteration is
-        podcast-ordered, so even a small cache turns that back into one read
-        per podcast. An id-to-row map is cached with it, so finding one episode
-        is a dict lookup rather than a scan of the podcast's rows.
-
-        Catalog columns the episodes tree does not carry are merged into each
-        row. In SPoRC there are none, so this costs nothing there; in a derived
-        corpus that keeps its labels in the catalog, it is how they reach
-        ``Episode.extra``.
+        Cached as Arrow, not as dicts: building one Episode then converts one
+        row, where converting the whole partition turned every transcript of
+        the show into a Python string to serve one of them.
         """
-        cached = self._episode_partition_cache.get(podcast_id)
-        if cached is not None:
-            self._episode_partition_cache.move_to_end(podcast_id)
-            return cached
+        cache = self._episode_partition_cache
+        hit = cache.get(podcast_id)
+        if hit is not None:
+            cache.move_to_end(podcast_id)
+            return hit
 
         table = self._read_tree("episodes", podcast_id)
-        rows: List[Dict[str, Any]] = [] if table is None else table.to_pylist()
+        if table is None or table.num_rows == 0:
+            return None
+        ids = table.column("episode_id").to_numpy(zero_copy_only=False)
+        entry = (table, {e: i for i, e in enumerate(ids.tolist())})
+        cache[podcast_id] = entry
+        total = self.__dict__.get("_episode_cache_bytes", 0) + table.nbytes
+        while cache and (len(cache) > _EPISODE_PARTITION_CACHE_SIZE
+                         or (total > _EPISODE_PARTITION_CACHE_BYTES
+                             and len(cache) > 1)):
+            _pid, (old, _ix) = cache.popitem(last=False)
+            total -= old.nbytes
+        self._episode_cache_bytes = total
+        return entry
 
-        if rows:
-            have = set(table.column_names)
-            missing = [c for c in self.episode_table.column_names
-                       if c not in have and c not in _known_episode_columns()]
-            if missing:
-                cat_rows = self.episode_catalog.take(
-                    self._catalog_rows_for_podcast(podcast_id),
-                    ["episode_id"] + missing).to_pylist()
-                by_id = {r.pop("episode_id"): r for r in cat_rows}
-                for row in rows:
-                    row.update(by_id.get(row.get("episode_id"), {}))
+    def _catalog_only_episode_columns(self) -> List[str]:
+        """Catalog columns sporc does not model, candidates for merging."""
+        got = self.__dict__.get("_catalog_only_cols")
+        if got is None:
+            got = [c for c in self.episode_table.column_names
+                   if c not in _known_episode_columns()]
+            self._catalog_only_cols = got
+        return got
 
-        self._episode_partition_cache[podcast_id] = rows
-        self._episode_row_index[podcast_id] = {r.get("episode_id"): r
-                                               for r in rows}
-        # Partitions carry full transcripts, so this is bounded by podcast count
-        # rather than left to grow over a whole-corpus pass.
-        while len(self._episode_partition_cache) > _EPISODE_PARTITION_CACHE_SIZE:
-            evicted, _ = self._episode_partition_cache.popitem(last=False)
-            self._episode_row_index.pop(evicted, None)
+    def _merge_catalog_columns(self, rows: List[Dict[str, Any]]) -> None:
+        """
+        Add catalog columns the episodes tree does not carry to *rows*. In
+        SPoRC there are none, so this costs nothing there; in a derived corpus
+        that keeps its labels in the catalog, it is how they reach
+        ``Episode.extra``.
+        """
+        missing = [c for c in self._catalog_only_episode_columns()
+                   if rows and c not in rows[0]]
+        if not missing:
+            return
+        cat = self.episode_catalog
+        where = cat.rows_of([r.get("episode_id") for r in rows])
+        ok = where >= 0
+        if not ok.any():
+            return
+        extra = cat.take(where[ok], missing).to_pylist()
+        for row, add in zip((r for r, k in zip(rows, ok) if k), extra):
+            row.update(add)
+
+    def _read_podcast_episodes_partition(self, podcast_id: str) -> List[Dict[str, Any]]:
+        """
+        Every episode row of one podcast from the episodes tree (transcripts
+        included), as dicts, with catalog-only columns merged in.
+        """
+        entry = self._episode_partition(podcast_id)
+        if entry is None:
+            return []
+        rows = entry[0].to_pylist()
+        self._merge_catalog_columns(rows)
         return rows
+
+    def _episode_row(self, podcast_id: str, episode_id: str
+                     ) -> Optional[Dict[str, Any]]:
+        """One episode's row from the episodes tree, or None."""
+        entry = self._episode_partition(podcast_id)
+        if entry is None:
+            return None
+        i = entry[1].get(episode_id)
+        if i is None:
+            return None
+        rows = entry[0].slice(i, 1).to_pylist()
+        self._merge_catalog_columns(rows)
+        return rows[0]
 
     def _episode_dict_to_object(
         self, erow: Dict[str, Any], pinfo: Dict[str, Any]
@@ -2297,7 +2450,8 @@ class ParquetBackend(PersonMixin):
             pf = self._open_parquet(os.path.join(self._source.root, rel))
             names = set(pf.schema_arrow.names)
             cols = [c for c in self._SCAN_COLUMNS if c in names]
-            table = pf.read_row_group(loc.row_group, columns=cols)
+            table = self._podcast_slice(
+                pf.read_row_group(loc.row_group, columns=cols), loc)
             if filt is not None:
                 table = table.filter(filt)
             yield from table.to_batches()
@@ -2355,6 +2509,12 @@ class ParquetBackend(PersonMixin):
             e = pads.field("inferred_speaker_role") == speaker_role
             filt = e if filt is None else (filt & e)
 
+        if podcast_id is None and mode in ("exact", "regex"):
+            hits = self._scan_turns_duckdb(query, mode, speaker_role,
+                                           stop_after)
+            if hits is not None:
+                return hits
+
         terms = [t for t in query.lower().split() if t] or [query.lower()]
         if mode == "fts" or stop_after is None:
             stop_after = None
@@ -2389,25 +2549,81 @@ class ParquetBackend(PersonMixin):
                 scores = None
 
             for i, row in enumerate(hits.to_pylist()):
-                turn_text = row.get("turn_text") or ""
-                results.append({
-                    "episode_id": row.get("episode_id"),
-                    "podcast_id": row.get("podcast_id"),
-                    "turn_count": row.get("turn_count"),
-                    "turn_text": turn_text,
-                    "start_time": row.get("start_time"),
-                    "end_time": row.get("end_time"),
-                    "duration": row.get("duration"),
-                    "speaker_role": row.get("inferred_speaker_role"),
-                    "speaker_name": row.get("inferred_speaker_name"),
-                    "word_count": len(turn_text.split()),
-                    "score": float(scores[i]) if scores is not None else 1.0,
-                })
+                results.append(self._hit_dict(
+                    row, float(scores[i]) if scores is not None else 1.0))
             if stop_after is not None and len(results) >= stop_after:
                 break
 
         results.sort(key=lambda r: r["score"], reverse=True)
         return results
+
+    @staticmethod
+    def _hit_dict(row: Dict[str, Any], score: float) -> Dict[str, Any]:
+        turn_text = row.get("turn_text") or ""
+        return {
+            "episode_id": row.get("episode_id"),
+            "podcast_id": row.get("podcast_id"),
+            "turn_count": row.get("turn_count"),
+            "turn_text": turn_text,
+            "start_time": row.get("start_time"),
+            "end_time": row.get("end_time"),
+            "duration": row.get("duration"),
+            "speaker_role": row.get("inferred_speaker_role"),
+            "speaker_name": row.get("inferred_speaker_name"),
+            "word_count": len(turn_text.split()),
+            "score": score,
+        }
+
+    def _scan_turns_duckdb(self, query: str, mode: str,
+                           speaker_role: Optional[str],
+                           stop_after: Optional[int]
+                           ) -> Optional[List[Dict[str, Any]]]:
+        """
+        A corpus-wide ``exact`` or ``regex`` scan run by DuckDB, or None when
+        DuckDB is not installed.
+
+        The same matching as the Arrow scan (RE2 regexes, case-insensitive
+        substrings), but DuckDB decodes the part files on several threads
+        whatever ``OMP_NUM_THREADS`` says, where Arrow follows it and on a
+        shared host often gets one. Hits come back in file order, so a limit
+        keeps the first ones, as the Arrow scan does.
+        """
+        try:
+            import duckdb
+        except ImportError:
+            return None
+        sm = self.shard_map
+        paths = []
+        for part in sm.parts("turns_text"):
+            rel = sm.relpath("turns_text", part)
+            if self._source.exists_locally(rel):
+                paths.append(os.path.join(self._source.root, rel))
+        if not paths:
+            return []
+        names = set(self._open_parquet(paths[0]).schema_arrow.names)
+        cols = [c for c in self._SCAN_COLUMNS if c in names]
+        if speaker_role is not None and "inferred_speaker_role" not in names:
+            return []
+
+        files = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
+        pred = ("regexp_matches(turn_text, ?)" if mode == "regex"
+                else "contains(lower(turn_text), lower(?))")
+        params: List[Any] = [query]
+        if speaker_role is not None:
+            pred += " AND inferred_speaker_role = ?"
+            params.append(speaker_role)
+        sql = (f"SELECT {', '.join(cols)} FROM read_parquet([{files}]) "
+               f"WHERE {pred}")
+        if stop_after is not None:
+            sql += f" LIMIT {int(stop_after)}"
+        con = duckdb.connect()
+        try:
+            con.execute(f"SET threads = {min(8, os.cpu_count() or 1)}")
+            con.execute("SET enable_progress_bar = false")
+            table = con.execute(sql, params).fetch_arrow_table()
+        finally:
+            con.close()
+        return [self._hit_dict(row, 1.0) for row in table.to_pylist()]
 
     def _warn_scanning(self, n_pods: int) -> None:
         """Say what a scan actually covered, once."""
@@ -2490,7 +2706,9 @@ class ParquetBackend(PersonMixin):
 
         Args:
             query: Search query string.
-            mode: "fts" (BM25 ranked), "exact" (ILIKE), or "regex".
+            mode: "fts" (BM25 ranked), "exact" (case-insensitive substring)
+                or "regex". A regex is case-sensitive, as in DuckDB and
+                Python; start it with ``(?i)`` to ignore case.
             podcast_id: Filter to a specific podcast.
             episode_id: Filter to a specific episode.
             speaker_role: Filter by speaker role ("host", "guest", etc.).
@@ -2830,7 +3048,7 @@ class ParquetBackend(PersonMixin):
             self._warn_scanning(len(pods))
             row_dicts = self._scan_turns(
                 word, mode="exact", podcast_id=podcast_id,
-                speaker_role=speaker_role,
+                speaker_role=speaker_role, stop_after=limit,
             )[:limit]
         else:
             con = self._search_db_con

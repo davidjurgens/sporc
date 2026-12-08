@@ -271,7 +271,7 @@ def add_speaker_columns(df: "pd.DataFrame", *, copy: bool = True
     ``pd.read_parquet``.
     """
     pd = _require_pandas()
-    from .constants import PLACEHOLDER_SPEAKERS
+    from .constants import GUEST_ROLES, HOST_ROLES, PLACEHOLDER_SPEAKERS
 
     out = df.copy() if copy else df
 
@@ -286,8 +286,8 @@ def add_speaker_columns(df: "pd.DataFrame", *, copy: bool = True
 
     if "inferred_speaker_role" in out.columns:
         role = out["inferred_speaker_role"]
-        out["is_host"] = role == "host"
-        out["is_guest"] = role == "guest"
+        out["is_host"] = role.isin(HOST_ROLES)
+        out["is_guest"] = role.isin(GUEST_ROLES)
         out["has_inferred_role"] = role.notna() & ~role.isin(
             PLACEHOLDER_SPEAKERS) & (role != "")
 
@@ -474,8 +474,12 @@ def _scan_frame(backend: "ParquetBackend", tree: str, table: str, *,
         e = pads.field("episode_id").isin(pa.array(episode_ids, pa.string()))
         expr = e if expr is None else (expr & e)
 
+    filter_cols = list(filters.columns_needed(where))
+    if episode_ids is not None:
+        filter_cols.append("episode_id")
     result = backend.scan_tree(tree, podcast_ids=ids, columns=read_cols,
-                               parts=parts, filter=expr)
+                               parts=parts, filter=expr,
+                               filter_columns=filter_cols)
     if rest and result.num_rows:
         result = filters.filter_table(result, rest, f"the {table} table")
     if columns is not None and result.num_columns:

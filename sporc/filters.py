@@ -10,7 +10,7 @@ written against one reads the same against another::
         "derived_category": ["fringe", "core"],    # any of
         "duration_seconds": (600, None),           # range, inclusive; None is open
         "ep_subtopics": "nutrition",               # list column: contains
-        "block_kind": {"not_in": ["inserted_ad", "show_intro"]},
+        "block_kind": {"not_in": ["show_intro", "show_outro"]},
         "transcript_model": {"is_null": False},
     }
 

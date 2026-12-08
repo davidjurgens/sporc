@@ -397,6 +397,16 @@ class SPORCDataset:
                 unresolved.append(pid)
 
         for title in spec["podcast_titles"]:
+            # A list entry is sorted into ids and titles by its shape, and not
+            # every dataset's ids have SPoRC's shape (a derived build may use
+            # "pi<number>" for a feed with no URL). An exact id wins.
+            if backend.has_podcast(title):
+                pids.append(title)
+                continue
+            row = backend.get_episode_by_id(title)
+            if row is not None:
+                pids.append(str(row["podcast_id"]))
+                continue
             try:
                 pids.append(backend.get_podcast_by_name(title)["podcast_id"])
             except NotFoundError:
@@ -574,14 +584,7 @@ class SPORCDataset:
             self._warn_if_whole_corpus(
                 len(keys), "search_episodes()", "max_episodes=N")
 
-        episodes = []
-        for pid, eid in keys:
-            try:
-                episodes.append(
-                    self._parquet_backend.build_episode_object(pid, eid))
-            except Exception as e:
-                logger.debug("Skipping episode during search: %s", e)
-        return episodes
+        return self._build_episodes(keys, "search")
 
     def search_podcasts(self, max_podcasts: Optional[int] = None,
                         sampling_mode: str = "first",
@@ -706,14 +709,26 @@ class SPORCDataset:
         keys = list(self._parquet_backend.iter_episode_keys())
         self._warn_if_whole_corpus(len(keys), "get_all_episodes()",
                                    "iterate_episodes(max_episodes=N)")
-        episodes = []
-        for pid, eid in keys:
+        return self._build_episodes(keys, "get_all_episodes")
+
+    def _build_episodes(self, keys, what: str) -> List[Episode]:
+        """
+        Episode objects for ``(podcast_id, episode_id)`` keys, in key order.
+
+        Built in file order and then put back. A podcast's episodes come from
+        one row group, and a part file's footer is parsed once per handle, so
+        building in the order the keys arrive (catalog order, or random) would
+        re-read row groups and re-open parts that file order reads once.
+        """
+        backend = self._parquet_backend
+        built: Dict[int, Episode] = {}
+        for i in backend.reading_order(keys):
+            pid, eid = keys[i]
             try:
-                episodes.append(
-                    self._parquet_backend.build_episode_object(pid, eid))
+                built[i] = backend.build_episode_object(pid, eid)
             except Exception as e:
-                logger.debug("Skipping episode: %s", e)
-        return episodes
+                logger.debug("Skipping episode during %s: %s", what, e)
+        return [built[i] for i in range(len(keys)) if i in built]
 
     def iterate_episodes(self, max_episodes: Optional[int] = None,
                          sampling_mode: str = "first",
@@ -804,7 +819,9 @@ class SPORCDataset:
 
         Args:
             query: Search query string.
-            mode: "fts" (BM25 ranked), "exact" (ILIKE), or "regex".
+            mode: "fts" (BM25 ranked), "exact" (case-insensitive substring)
+                or "regex". A regex is case-sensitive, as in DuckDB and
+                Python; start it with ``(?i)`` to ignore case.
             podcast_id: Filter to a specific podcast.
             episode_id: Filter to a specific episode.
             speaker_role: Filter by speaker role.
@@ -827,7 +844,9 @@ class SPORCDataset:
 
         Args:
             query: Search query string.
-            mode: "fts" (BM25 ranked), "exact" (ILIKE), or "regex".
+            mode: "fts" (BM25 ranked), "exact" (case-insensitive substring)
+                or "regex". A regex is case-sensitive, as in DuckDB and
+                Python; start it with ``(?i)`` to ignore case.
             limit: Maximum number of episodes.
 
         Returns:

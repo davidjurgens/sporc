@@ -257,6 +257,13 @@ print("Speaker distribution:", stats["speaker_distribution"])
 6. Opt into the big extras deliberately. `include_search_db` (~14 GB) and
    `include_turn_text` (~19 GB) are only needed for full-text search;
    `load_audio_features` pulls a separate acoustics tree.
+7. Check how many threads Arrow has. The frame readers decode Parquet through
+   Arrow, which sizes its thread pool from `OMP_NUM_THREADS`. Shared machines
+   often set that to 1 for every login shell, and then a whole-tree read runs
+   on one core. `pyarrow.cpu_count()` says what Arrow will use, and
+   `pyarrow.set_cpu_count(8)` at the top of a script raises it. The corpus-wide
+   `exact` and `regex` scans go through DuckDB when it is installed, which
+   does not read that variable.
 
 ## See also
 
