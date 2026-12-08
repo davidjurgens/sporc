@@ -60,7 +60,8 @@ For 1,000 episodes drawn at random, which opens every part and reads about a
 thousand groups, these figures put 2 MiB at about 24 s on SPoRC and 12 s on
 the health corpus, against about 157 s and 33 s for 32 MiB, the target in
 sporc 1.4.1. Measured end to end through sporc, the 32 MiB builds took 121 s
-and 25 s.
+and 25 s, and SPoRC rebuilt at 2 MiB took 18 s, against 43 s for its format-1
+layout with one podcast per group.
 Files are about 2% larger at 2 MiB. Bytes are Arrow's in-memory size
 (`Table.nbytes`), which is deterministic, unlike compressed size.
 
