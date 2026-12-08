@@ -123,4 +123,5 @@ nav:
       - Phonetics: reference/phonetics.md
       - Exceptions & constants: reference/misc.md
   - Building a dataset: custom-datasets.md
+  - Layout format 2: layout-spec.md
   - Contributing: contributing.md

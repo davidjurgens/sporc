@@ -142,8 +142,13 @@ class SPORCDataset:
         "metadata/episode_catalog.parquet",
         "metadata/category_index.parquet",
         "metadata/hostname_index.parquet",
-        # Required from dataset 1.1: without it no podcast can be located
-        # inside the part files.
+    ]
+
+    # Required from dataset 1.1: without one no podcast can be located inside
+    # the part files. Format 2 datasets (packed row groups) ship the second
+    # name instead of the first; whichever exists is fetched.
+    _SHARD_MAP_CANDIDATES = [
+        "metadata/shard_map_v2.parquet",
         "metadata/shard_map.parquet",
     ]
 
@@ -229,6 +234,12 @@ class SPORCDataset:
             raise DatasetAccessError(
                 f"Could not locate manifest.json in {cls.DATASET_ID}."
             )
+        if not any(cls._download_one(rel, token=token, cache_dir=cache_dir)
+                   for rel in cls._SHARD_MAP_CANDIDATES):
+            raise DatasetAccessError(
+                f"{cls.DATASET_ID} has no shard map (looked for "
+                f"{', '.join(cls._SHARD_MAP_CANDIDATES)}). The dataset layout "
+                "may have changed.")
         return root
 
     def __init__(self, parquet_dir: Optional[str] = None,

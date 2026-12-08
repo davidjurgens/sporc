@@ -66,7 +66,7 @@ from .constants import (
     get_popular_subcategories,
 )
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 __author__ = "David Jurgens"
 __email__ = "jurgens@umich.edu"
 

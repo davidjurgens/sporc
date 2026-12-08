@@ -34,7 +34,10 @@ class TestInit:
         """By default only the catalogs are fetched, not the ~57GB of partitions."""
         SPORCDataset()
         got = [c.kwargs["filename"] for c in mock_dl.call_args_list]
-        assert got == SPORCDataset._CORE_METADATA + SPORCDataset._OPTIONAL_METADATA
+        # The fake hub has every file, so the format-2 map is found first.
+        assert got == (SPORCDataset._CORE_METADATA
+                       + SPORCDataset._OPTIONAL_METADATA
+                       + SPORCDataset._SHARD_MAP_CANDIDATES[:1])
         # No partition or legacy file is touched at load time.
         assert not any(f.startswith(("episodes/", "turns/")) for f in got)
         assert not any(f.endswith(".jsonl.gz") for f in got)

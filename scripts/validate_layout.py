@@ -131,11 +131,35 @@ def _check_columns(report, name, columns, required):
     return True
 
 
+def _shard_map_path(meta, report):
+    """
+    The shard map to check: format 2's ``shard_map_v2.parquet`` if present,
+    else format 1's ``shard_map.parquet``.
+    """
+    v2 = os.path.join(meta, "shard_map_v2.parquet")
+    v1 = os.path.join(meta, "shard_map.parquet")
+    if os.path.exists(v2):
+        if os.path.exists(v1):
+            report.warn("shard_map", "both shard_map_v2.parquet and "
+                        "shard_map.parquet exist; sporc 1.4.1 and later read "
+                        "the first, older versions the second. Ship one.")
+        return v2
+    if os.path.exists(v1):
+        return v1
+    report.error("shard_map", "metadata/shard_map_v2.parquet (format 2) or "
+                 "metadata/shard_map.parquet (format 1) is required")
+    return None
+
+
 def check_catalogs(root, report):
     meta = os.path.join(root, "metadata")
     tables = {}
     for name, required in REQUIRED_CATALOGS.items():
         path = os.path.join(meta, f"{name}.parquet")
+        if name == "shard_map":
+            path = _shard_map_path(meta, report)
+            if path is None:
+                continue
         if not os.path.exists(path):
             report.error(name, f"metadata/{name}.parquet is missing")
             continue
@@ -146,6 +170,9 @@ def check_catalogs(root, report):
         if name == "shard_map" and "row_offset" in cols:
             read.append("row_offset")
         tables[name] = pq.read_table(path, columns=read)
+        if name == "shard_map":
+            tables["_shard_map_format"] = (
+                2 if path.endswith("shard_map_v2.parquet") else 1)
 
     pods = tables.get("podcast_catalog")
     eps = tables.get("episode_catalog")
@@ -260,8 +287,15 @@ def check_shard_map(root, report, tables, scan=None):
                 report.warn(f"tree[{tree}]", f"{len(differing)} part(s) have a "
                             f"different schema from {parts[0]}, e.g. "
                             f"{_sample(differing, 3)}")
+        n_pods = sum(len(by_part[(tree, p)]) for p in parts)
+        if n_groups != n_pods and tables.get("_shard_map_format") == 1:
+            report.error(f"shard_map[{tree}]", "row groups are shared between "
+                         "podcasts, but the map is shard_map.parquet. sporc "
+                         "before 1.4 reads that name and ignores row_offset, "
+                         "so it would return whole row groups as one podcast. "
+                         "Write it as shard_map_v2.parquet (format 2).")
+            errors += 1
         if not errors:
-            n_pods = sum(len(by_part[(tree, p)]) for p in parts)
             shape = ("one row group each" if n_groups == n_pods
                      else f"packed into {n_groups:,} row groups")
             report.ok(f"shard_map[{tree}]", f"{len(parts)} part(s), "
@@ -505,6 +539,16 @@ def check_manifest(root, report):
     except ValueError as e:
         report.error("manifest", f"manifest.json is not valid JSON: {e}")
         return
+    if os.path.exists(os.path.join(root, "metadata", "shard_map_v2.parquet")):
+        need = str(manifest.get("sporc_min_version") or "0")
+        have = tuple(int("".join(c for c in p if c.isdigit()) or 0)
+                     for p in need.split("."))
+        if have < (1, 4, 1):
+            report.error("manifest", "a format-2 dataset (shard_map_v2.parquet) "
+                         "needs sporc_min_version of at least 1.4.1, so that "
+                         f"older readers refuse it; it says {need!r}")
+        else:
+            report.ok("manifest", f"format 2, sporc_min_version {need}")
     listed = json.dumps(manifest)
     meta = os.path.join(root, "metadata")
     unlisted = [n for n in sorted(os.listdir(meta))

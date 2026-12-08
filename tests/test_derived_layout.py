@@ -260,13 +260,17 @@ def build_layout(root, *, turn_person_id=True, words=True,
     if packed:
         keys += ("row_offset",)
     smap = pa.table({k: [r[i] for r in shard] for i, k in enumerate(keys)})
-    with pq.ParquetWriter(os.path.join(meta, "shard_map.parquet"),
+    # A packed map goes under format 2's name, which sporc before 1.4 lacks.
+    smap_name = "shard_map_v2.parquet" if packed else "shard_map.parquet"
+    with pq.ParquetWriter(os.path.join(meta, smap_name),
                           smap.schema) as w:
         for tree in sorted(set(smap.column("tree").to_pylist())):
             w.write_table(smap.filter(pc.equal(smap.column("tree"), tree)))
 
     with open(os.path.join(root, "manifest.json"), "w") as f:
-        json.dump({"version": "test", "record_counts": {
+        json.dump({"version": "test",
+                   **({"sporc_min_version": "1.4.1"} if packed else {}),
+                   "record_counts": {
             "podcasts": 3, "episodes": 4}, "files": sorted(
                 "metadata/" + n for n in os.listdir(meta))}, f)
     return root
@@ -749,7 +753,7 @@ class TestPackedRowGroups:
             t[1] for t in TURNS[E3]]
 
     def test_validator_catches_a_wrong_offset(self, packed):
-        path = os.path.join(packed, "metadata", "shard_map.parquet")
+        path = os.path.join(packed, "metadata", "shard_map_v2.parquet")
         t = pq.read_table(path).to_pydict()
         i = next(i for i, (p, tree) in enumerate(zip(t["podcast_id"],
                                                        t["tree"]))
@@ -811,3 +815,100 @@ class TestPeerReportFixes:
         ds = SPORCDataset(parquet_dir=root, allow_downloads=False,
                           subset=["pi12345"])
         assert [p.podcast_id for p in ds.search_podcasts()] == ["pi12345"]
+
+
+class TestLayoutFormat2:
+    """The reference writer, the repack script and the old-reader guard."""
+
+    def _frames(self, root):
+        ds = SPORCDataset(parquet_dir=root, allow_downloads=False)
+        tx = ds.transcripts_frame(episode_ids=[E1, E2, E3, E4])
+        turns = ds.turns_frame(["episode_id", "turn_count", "turn_text"])
+        objs = {e: ds.get_episode(e).transcript for e in (E1, E2, E3, E4)}
+        return (tx.sort_values("episode_id").reset_index(drop=True),
+                turns.sort_values(["episode_id", "turn_count"])
+                .reset_index(drop=True), objs)
+
+    def test_repack_keeps_content_and_validates(self, tmp_path):
+        src = build_layout(str(tmp_path / "v1"))
+        dest = str(tmp_path / "v2")
+        r = subprocess.run(
+            [sys.executable, "-I", os.path.join(REPO, "scripts",
+                                                "repack_layout.py"),
+             src, dest, "--version", "test.1", "--trees", "episodes",
+             "turns_text"], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "identical in order" in r.stdout
+        meta = os.path.join(dest, "metadata")
+        assert os.path.exists(os.path.join(meta, "shard_map_v2.parquet"))
+        assert not os.path.exists(os.path.join(meta, "shard_map.parquet"))
+        manifest = json.load(open(os.path.join(dest, "manifest.json")))
+        assert manifest["layout"]["format"] == 2
+        assert manifest["sporc_min_version"] == "1.4.1"
+        smap = pq.read_table(os.path.join(meta, "shard_map_v2.parquet"))
+        ep = smap.filter(pc.equal(smap.column("tree"), "episodes"))
+        # Repacking ignores the source's part boundaries: three small
+        # podcasts fill one row group of one part.
+        assert set(zip(ep.column("part").to_pylist(),
+                       ep.column("row_group").to_pylist())) == {
+            ("part-0000.parquet", 0)}
+        assert ep.column("row_offset").to_pylist() == [0, 2, 3]
+        v = _validate(dest)
+        assert v.returncode == 0, v.stdout
+        a, b = self._frames(src), self._frames(dest)
+        assert a[0].equals(b[0]) and a[1].equals(b[1]) and a[2] == b[2]
+
+    def test_source_files_are_linked_not_rewritten(self, tmp_path):
+        src = build_layout(str(tmp_path / "v1"))
+        dest = str(tmp_path / "v2")
+        from importlib import util
+        spec = util.spec_from_file_location(
+            "repack_layout", os.path.join(REPO, "scripts", "repack_layout.py"))
+        mod = util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.main([src, dest]) == 0
+        a = os.path.join(src, "turns", "text", "part-000.parquet")
+        b = os.path.join(dest, "turns", "text", "part-000.parquet")
+        assert os.path.samefile(a, b)
+        assert sorted(os.listdir(os.path.join(dest, "episodes"))) == [
+            "part-0000.parquet"]
+
+    def test_pack_sorted_groups_and_offsets(self, tmp_path):
+        from sporc import layout
+        src = str(tmp_path / "sorted.parquet")
+        pids = ["a"] * 3 + ["b"] * 2 + ["c"] * 6 + ["d"]
+        pq.write_table(pa.table({"podcast_id": pids,
+                                 "episode_id": [str(i) for i in range(12)]}),
+                       src)
+        rows = layout.pack_sorted(src, str(tmp_path / "tree"), "episodes",
+                                  target=(5, 1 << 20))
+        got = [(r["podcast_id"], r["row_group"], r["row_offset"],
+                r["num_rows"]) for r in rows]
+        # a+b fill a group; c alone exceeds the target and is not split.
+        assert got == [("a", 0, 0, 3), ("b", 0, 3, 2), ("c", 1, 0, 6),
+                       ("d", 2, 0, 1)]
+
+    def test_pack_sorted_refuses_unsorted_input(self, tmp_path):
+        from sporc import layout
+        src = str(tmp_path / "unsorted.parquet")
+        pq.write_table(pa.table({"podcast_id": ["a", "b", "a"]}), src)
+        with pytest.raises(ValueError):
+            layout.pack_sorted(src, str(tmp_path / "tree"), "episodes")
+
+    def test_old_name_with_packed_groups_fails_validation(self, tmp_path):
+        root = build_layout(str(tmp_path / "bad"), packed=True)
+        meta = os.path.join(root, "metadata")
+        os.rename(os.path.join(meta, "shard_map_v2.parquet"),
+                  os.path.join(meta, "shard_map.parquet"))
+        r = _validate(root)
+        assert r.returncode == 1 and "shard_map_v2" in r.stdout
+
+    def test_newer_dataset_is_refused(self, tmp_path):
+        from sporc.exceptions import DatasetAccessError
+        root = build_layout(str(tmp_path / "future"))
+        path = os.path.join(root, "manifest.json")
+        m = json.load(open(path))
+        m["sporc_min_version"] = "99.0"
+        json.dump(m, open(path, "w"))
+        with pytest.raises(DatasetAccessError, match="99.0"):
+            SPORCDataset(parquet_dir=root, allow_downloads=False)

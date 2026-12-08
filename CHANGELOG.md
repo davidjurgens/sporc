@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.4.1
+
+**Layout format 2.** Packed row groups get a format of their own, written
+down in `docs/layout-spec.md` and implemented in the new `sporc.layout`
+module. Its shard map is `metadata/shard_map_v2.parquet`. 1.4.0 read
+`row_offset` from `shard_map.parquet`, but every sporc before it ignores the
+column there and would return a whole shared row group as one podcast without
+complaint; under the new name an older client fails to open the dataset
+instead. A format-2 manifest says `"sporc_min_version": "1.4.1"`, and sporc now
+refuses any dataset whose `sporc_min_version` is newer than itself.
+
+The spec fixes everything a builder chooses: 512 rows or 32 MiB per episodes
+row group, with no podcast split; one podcast per group for the turn trees;
+parts of up to 512 MiB in memory named `part-NNNN.parquet`; zstd level 3;
+statistics on `podcast_id` and `episode_id` only, which halves an episodes
+footer; and the shard map's schema and order. `sporc.layout.TreeWriter` and
+`pack_sorted` write it from sorted rows, and `scripts/repack_layout.py` makes a
+format-2 copy of an existing dataset with the content unchanged. Files it does
+not rewrite are hard-linked from the source, and it checks that the rewritten
+trees hold the same episode ids in the same order.
+
+`scripts/validate_layout.py` reads either map, rejects shared row groups under
+the old name, and checks the manifest's `sporc_min_version` on a format-2
+dataset.
+
 ## 1.4.0
 
 Fixes and speedups from running sporc on a 5-million-episode derived corpus

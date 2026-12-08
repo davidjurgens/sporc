@@ -13,6 +13,7 @@ metadata/
     category_index.parquet       required
     hostname_index.parquet       required
     shard_map.parquet            required once there are trees
+                                 (shard_map_v2.parquet in format 2)
     speakers.parquet             optional: the person layer
     persons.parquet              optional
     person_shows.parquet         optional
@@ -50,7 +51,8 @@ episodes opens in a few seconds and costs memory only for what is read.
 
 Each tree is a set of part files holding many podcasts. A podcast's rows are
 contiguous and sit inside one row group, so reading one podcast is one
-row-group read. `metadata/shard_map.parquet` says where each podcast is, one
+row-group read. `metadata/shard_map.parquet` (`shard_map_v2.parquet` in
+[format 2](layout-spec.md)) says where each podcast is, one
 row per podcast per tree:
 
 | Column | |
@@ -60,7 +62,7 @@ row per podcast per tree:
 | `part` | file name within the tree's directory |
 | `row_group` | index of the row group holding the podcast in that file |
 | `num_rows` | the podcast's rows |
-| `row_offset` | optional: the podcast's first row within the row group, 0 if absent |
+| `row_offset` | the podcast's first row within the row group; format 2 only |
 
 Write the shard map with one row group per tree. A podcast with no data in a
 tree simply has no row for it.
@@ -100,9 +102,12 @@ to 16,384-row groups made a 100-podcast read four times slower for no
 noticeable gain. Pack a turn tree only if its footers run to tens of
 megabytes.
 
-Leave out `row_offset`, or write 0, for a podcast that has a row group to
-itself. sporc versions before 1.4 ignore the column and read whole row groups,
-so a packed dataset needs sporc 1.4 or later.
+A packed dataset is layout format 2: its shard map is
+`metadata/shard_map_v2.parquet`, with `row_offset` on every row, and its
+manifest says `"sporc_min_version": "1.4.1"`. The new file name keeps older
+sporc versions, which ignore `row_offset`, from misreading it. The
+[format 2 spec](layout-spec.md) has the exact rules, and `sporc.layout` and
+`scripts/repack_layout.py` write it.
 
 Required tree columns:
 

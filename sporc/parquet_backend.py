@@ -293,6 +293,10 @@ class ParquetBackend(PersonMixin):
         # never pays for that tree's entries.
         self._shard_map = None
 
+        # Before any cache: a dataset may need a newer reader than this one,
+        # and an older reader can misread a newer layout without erroring.
+        self._check_reader_version()
+
         cache_idx = os.path.join(self._cache_dir or self._meta_dir,
                                  "_index_cache.pkl")
         self._lookups_path = cache_idx[:-len(".pkl")] + ".lookups.pkl"
@@ -680,6 +684,18 @@ class ParquetBackend(PersonMixin):
     # ------------------------------------------------------------------
     # Podcast lookups
     # ------------------------------------------------------------------
+    def _check_reader_version(self) -> None:
+        from . import __version__
+        from .layout import check_reader_version
+
+        path = os.path.join(self.data_dir, "manifest.json")
+        try:
+            with open(path) as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            return
+        check_reader_version(manifest, __version__)
+
     def get_podcast_by_name(self, name: str) -> Dict[str, Any]:
         """
         Lookup a podcast by title (exact, then case-insensitive, then partial).
@@ -717,7 +733,13 @@ class ParquetBackend(PersonMixin):
         if self._shard_map is None:
             from .shard_map import ShardMap
 
-            path = self._source.path("metadata/shard_map.parquet")
+            from .layout import SHARD_MAP_FILES
+
+            # Format 2 (packed row groups) names its map differently, so that
+            # sporc before 1.4 fails to open it rather than misread it.
+            path = self._source.path(f"metadata/{SHARD_MAP_FILES[2]}")
+            if path is None:
+                path = self._source.path(f"metadata/{SHARD_MAP_FILES[1]}")
             if path is None:
                 raise DatasetAccessError(
                     "metadata/shard_map.parquet is missing. It is required from "
