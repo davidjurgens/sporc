@@ -44,8 +44,11 @@ MIN_SPORC_VERSION = "1.4.1"
 #: before a podcast that would take it past either one; a podcast larger than
 #: both gets a group to itself and is never split. None means one podcast per
 #: row group, which suits trees whose podcasts are already thousands of rows.
+#: The episodes byte cap is what usually binds: reading one podcast decodes its
+#: whole group, so the cap bounds that cost, while the row cap only matters for
+#: podcasts with near-empty transcripts.
 ROW_GROUP_TARGETS = {
-    "episodes": (512, 32 << 20),
+    "episodes": (512, 2 << 20),
     "turns_text": None,
     "turns_metrics": None,
     "acoustics": None,

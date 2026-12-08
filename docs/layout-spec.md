@@ -40,13 +40,33 @@ whatever its size.
 
 | Tree | Target rows | Target bytes (in memory) |
 |---|---|---|
-| `episodes` | 512 | 32 MiB |
+| `episodes` | 512 | 2 MiB |
 | `turns/text`, `turns/metrics`, `acoustics`, `turns/words` | one podcast per group | |
 
-The byte target matters for `episodes`, where transcripts run from nothing to
-hundreds of kilobytes: 512 rows of long transcripts would make one group too
-big to read for a single podcast. Bytes are Arrow's in-memory size
+For `episodes` the byte target is the one that usually closes a group.
+Reading one podcast means decoding its whole row group, so the byte target sets
+what a one-podcast read costs, while the number of groups sets what opening a
+file costs. Measured on three parts each of SPoRC and the health-podcasts
+corpus, with the page cache warm:
+
+| `episodes` row groups | SPoRC: open 3 parts | SPoRC: one podcast | health: open 3 parts | health: one podcast |
+|---|---|---|---|---|
+| one podcast each | 1,177 ms | 3 ms | 3,172 ms | 1 ms |
+| 512 rows or 2 MiB | 125 ms | 21 ms | 198 ms | 7 ms |
+| 512 rows or 8 MiB | 46 ms | 60 ms | 108 ms | 25 ms |
+| 512 rows or 32 MiB | 28 ms | 156 ms | 122 ms | 30 ms |
+
+For 1,000 episodes drawn at random, which opens every part and reads about a
+thousand groups, these figures put 2 MiB at about 24 s on SPoRC and 12 s on
+the health corpus, against about 157 s and 33 s for 32 MiB, the target in
+sporc 1.4.1. Measured end to end through sporc, the 32 MiB builds took 121 s
+and 25 s.
+Files are about 2% larger at 2 MiB. Bytes are Arrow's in-memory size
 (`Table.nbytes`), which is deterministic, unlike compressed size.
+
+The targets are not part of what a reader relies on: sporc reads any packing
+the shard map describes. A dataset written to 32 MiB groups is still format 2
+and needs no rebuild to stay readable, only to read faster.
 
 The turn trees stay at one podcast per row group because their podcasts are
 already thousands of rows. Their footers are a few megabytes and decode in a
@@ -132,7 +152,7 @@ A format-2 dataset adds to the manifest:
   "spec": "https://github.com/davidjurgens/sporc/blob/main/docs/layout-spec.md",
   "shard_map": "metadata/shard_map_v2.parquet",
   "ordering": "primary_subtopic, podcast_id, pub_date_ts, episode_id",
-  "packed_trees": {"episodes": {"target_rows": 512, "target_bytes": 33554432}}
+  "packed_trees": {"episodes": {"target_rows": 512, "target_bytes": 2097152}}
 }
 ```
 

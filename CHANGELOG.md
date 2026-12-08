@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.2
+
+`sporc.layout` closes an episodes row group at 2 MiB in memory instead of 32
+MiB, still capped at 512 rows. A one-podcast read decodes the podcast's whole
+group, and on SPoRC, whose transcripts are long, the 32 MiB groups made
+fetching 1,000 random episodes' transcripts take 121 s against 45 s with one
+podcast per group. Estimated from three parts, 2 MiB groups bring that to
+about 24 s on SPoRC and from about 33 s to 12 s on the health-podcasts corpus,
+for files about 2% larger. Nothing about the format changes: datasets written
+with the old target are still format 2, and sporc 1.4.1 reads both.
+
 ## 1.4.1
 
 **Layout format 2.** Packed row groups get a format of their own, written

@@ -93,9 +93,13 @@ Measured on one part of a corpus averaging 14 episodes per podcast:
 | up to 512 rows | 123 | 1.3 MB | 0.09 s | 1.4 s | 156 MB |
 | up to 2,048 rows | 29 | 0.3 MB | 0.02 s | 5.9 s | 153 MB |
 
-Around 500 rows suits `episodes`, which carries transcripts: reading 1,000
-episodes spread over 80 parts then costs seconds of footer decoding rather
-than two minutes. The turn trees have far more rows per podcast, so their
+For `episodes`, which carries transcripts, cap groups by size as well as rows.
+A one-podcast read decodes the podcast's whole group, so the size cap sets its
+cost: `sporc.layout` closes an episodes group at 512 rows or 2 MiB in memory,
+whichever comes first. On SPoRC, where transcripts are long, 512-row groups
+made reading 1,000 random episodes take 121 s against 45 s with one podcast
+per group; with the 2 MiB cap it comes to about 24 s. The
+[format 2 spec](layout-spec.md#row-groups) has the measurements. The turn trees have far more rows per podcast, so their
 footers stay small without packing: the same corpus's `turns/text` part of
 742 one-podcast groups has a 2 MB footer that decodes in 0.08 s, and packing it
 to 16,384-row groups made a 100-podcast read four times slower for no
