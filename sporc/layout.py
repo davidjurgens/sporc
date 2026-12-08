@@ -21,7 +21,8 @@ Format 1, SPoRC 1.1's layout, is the same thing with one podcast per row group
 and the map in ``metadata/shard_map.parquet``. The map file is renamed in
 format 2 because sporc before 1.4 ignores ``row_offset``: given a packed map
 under the old name it would return every podcast in a row group as the one
-asked for. Without the old name it fails to open the dataset instead.
+asked for. Without the old name it still serves the catalogs, which packing
+does not change, and raises on its first read of a tree.
 """
 
 import os

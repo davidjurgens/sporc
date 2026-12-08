@@ -7,9 +7,10 @@ down in `docs/layout-spec.md` and implemented in the new `sporc.layout`
 module. Its shard map is `metadata/shard_map_v2.parquet`. 1.4.0 read
 `row_offset` from `shard_map.parquet`, but every sporc before it ignores the
 column there and would return a whole shared row group as one podcast without
-complaint; under the new name an older client fails to open the dataset
-instead. A format-2 manifest says `"sporc_min_version": "1.4.1"`, and sporc now
-refuses any dataset whose `sporc_min_version` is newer than itself.
+complaint. Under the new name an older client still serves the catalogs,
+which packing does not change, and raises on its first read of a tree. A
+format-2 manifest says `"sporc_min_version": "1.4.1"`, and sporc now refuses
+any dataset whose `sporc_min_version` is newer than itself.
 
 The spec fixes everything a builder chooses: 512 rows or 32 MiB per episodes
 row group, with no podcast split; one podcast per group for the turn trees;

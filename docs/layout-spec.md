@@ -22,7 +22,9 @@ page covers only how the trees are laid out.
 The shard map's file name changes with the format because sporc before 1.4
 ignores `row_offset`. Given a packed map under the old name, it would return a
 whole row group as the podcast asked for, mixing in its neighbours' rows
-without any error. Under the new name it fails to open the dataset instead.
+without any error. Under the new name it opens the dataset and serves the
+catalogs, which packing does not touch, but raises "shard_map.parquet is
+missing" on its first read of episodes or turns.
 A format-2 dataset must not also ship `shard_map.parquet`.
 
 ## Row groups

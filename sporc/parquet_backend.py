@@ -736,7 +736,8 @@ class ParquetBackend(PersonMixin):
             from .layout import SHARD_MAP_FILES
 
             # Format 2 (packed row groups) names its map differently, so that
-            # sporc before 1.4 fails to open it rather than misread it.
+            # sporc before 1.4 errors on its first tree read rather than
+            # misread it.
             path = self._source.path(f"metadata/{SHARD_MAP_FILES[2]}")
             if path is None:
                 path = self._source.path(f"metadata/{SHARD_MAP_FILES[1]}")

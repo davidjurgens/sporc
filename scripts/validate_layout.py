@@ -545,8 +545,8 @@ def check_manifest(root, report):
                      for p in need.split("."))
         if have < (1, 4, 1):
             report.error("manifest", "a format-2 dataset (shard_map_v2.parquet) "
-                         "needs sporc_min_version of at least 1.4.1, so that "
-                         f"older readers refuse it; it says {need!r}")
+                         "needs sporc_min_version of at least 1.4.1, the first "
+                         f"version that reads it; it says {need!r}")
         else:
             report.ok("manifest", f"format 2, sporc_min_version {need}")
     listed = json.dumps(manifest)

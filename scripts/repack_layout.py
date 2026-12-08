@@ -103,6 +103,9 @@ def main(argv=None):
     ap.add_argument("--version", help="version string for the new manifest")
     ap.add_argument("--trees", nargs="+", default=["episodes"],
                     choices=sorted(TREE_DIRS))
+    ap.add_argument("--ordering",
+                    help="the storage order, for the manifest, when the "
+                    "source manifest's own description is missing or wrong")
     ap.add_argument("--copy", action="store_true",
                     help="copy unchanged files instead of hard-linking them")
     args = ap.parse_args(argv)
@@ -171,7 +174,7 @@ def main(argv=None):
         "format": layout.FORMAT_VERSION,
         "spec": "https://github.com/davidjurgens/sporc/blob/main/docs/layout-spec.md",
         "shard_map": smap_rel,
-        "ordering": old_layout.get("ordering"),
+        "ordering": args.ordering or old_layout.get("ordering"),
         "packed_trees": {t: {"target_rows": layout.ROW_GROUP_TARGETS[t][0],
                              "target_bytes": layout.ROW_GROUP_TARGETS[t][1]}
                          for t in rewrite if layout.ROW_GROUP_TARGETS.get(t)},
