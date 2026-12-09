@@ -48,18 +48,27 @@ about the turn. In a sample of 300 health-podcasts v0.4.1 episodes with turns,
 68% of turns and 40% of spoken seconds were unlabelled, so how you treat them
 changes results.
 
-In v0.4.1 the unlabelled turns come from two places. Measured on 40 of its 80
-turn files:
+In v0.4.1 the unlabelled turns come from three places. The figures are from 40
+of its 80 turn files, and the causes are from the team that built the
+labeller:
 
-- Episodes outside the `health_and_wellness` batch were never labelled: all
-  of their 15.0M turns and 87,863 hours are unlabelled.
-- Within that batch, 58% of turns are unlabelled but only 13% of hours. These
-  are mostly short fragments: the median unlabelled turn lasts 0.64 s, the
-  median labelled one 41 s. A further 26,243 episodes in the batch have no
-  labelled turn at all.
+- **Episodes outside the `health_and_wellness` batch** were never labelled:
+  all of their 15.0M turns and 87,863 hours. The labeller only looked for
+  that batch's diarization and transcripts.
+- **Episodes in the batch with no labelled turn at all**, 26,243 of them.
+  Of those in one turn file, 82% had never been diarized, 16% were diarized
+  after the list the labeller ran over was taken, and 2% had both and still
+  produced nothing, most of them on shows with only one episode.
+- **Short stretches within labelled episodes.** The labeller skips any
+  stretch of one speaker's turns that comes to fewer than 12 words: a
+  "mm-hm" or "yeah, exactly" between someone else's long turns. In the batch
+  these are 58% of turns but only 13% of hours, and the median one lasts
+  0.64 s against 41 s for a labelled turn. The limit applies to the stretch,
+  not the turn: a short turn inside a long stretch by the same speaker has the
+  stretch's kind, and a quarter of labelled turns are under 12 words.
 
 So `unlabeled="drop"` on v0.4.1 drops most of the corpus outside one batch,
-and little speech within it. Filter on `batch_name` first if you want only
+and only backchannels within it. Filter on `batch_name` first if you want only
 episodes that were labelled.
 
 Every function here takes `unlabeled=`:
@@ -158,16 +167,24 @@ because null matches no value.
 
 ## How complete the advertising labels are
 
-Treat advertising labels as precise but incomplete. Measured on the
-health-podcasts corpus by the team that built the labeller, against an LLM
-labelling 600 stretches:
+`ad_read` arrives with health-podcasts v0.5; v0.4.1 has no such turns. There,
+adverts are still among the `show_intro`, `show_outro` and `inserted_ad` turns,
+and excluding `ad_read` leaves them all in without any error. Check `by_kind`
+or `segment_typology["kinds"]` for the kinds a dataset actually has before
+relying on one.
 
-- 91.9% of what its advertising flag marks is promotion of some kind, and 72.3%
-  is a third-party sponsor read.
-- It finds about 59% of sponsor reads, with a wide interval (40–79%).
-- Most of the promotion it misses is hosts plugging their own courses or
+Treat the advertising labels as precise but incomplete. The team that built
+the labeller measured the v0.5 labels against an LLM labelling 600 stretches:
+
+- 91.9% of what the advertising labels mark is promotion of some kind, and
+  72.3% is a third-party sponsor read.
+- They find about 59% of sponsor reads, but the 95% interval runs from 40% to
+  79%: the figure rests on 5 sponsor reads found in 150 stretches the labels
+  had passed over. Precision is the firmer number.
+- Most of the promotion they miss is hosts plugging their own courses or
   asking for reviews.
 
 A show with only one episode in the corpus has nothing to compare its wording
-against, so the labeller cannot tell its boilerplate from its content and
-labels it all `content`.
+against, so the labeller cannot tell its boilerplate from its content. In
+v0.4.1 such shows were left unlabelled. From v0.5 they are labelled `content`,
+which means no evidence either way rather than checked and found clean.
