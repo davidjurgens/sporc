@@ -87,6 +87,16 @@ TURNS = {
 }
 
 CATEGORY = {P1: "core", P2: "fringe", P3: "core"}
+
+# The manifest block a labelled dataset carries; see docs/custom-datasets.md.
+SEGMENTS_BLOCK = {
+    "column": "block_kind",
+    "unit": "a run of consecutive turns by one diarized speaker",
+    "labeller": "test fixture",
+    "kinds": {"content": "the conversation", "show_intro": "intro",
+              "inserted_ad": "recurring material mid-episode"},
+    "parameters": {"rep_threshold": 0.94, "rep_threshold_default": 0.35},
+}
 EMBED_DIM = 4
 
 
@@ -270,6 +280,7 @@ def build_layout(root, *, turn_person_id=True, words=True,
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"version": "test",
                    **({"sporc_min_version": "1.4.1"} if packed else {}),
+                   "segments": SEGMENTS_BLOCK,
                    "record_counts": {
             "podcasts": 3, "episodes": 4}, "files": sorted(
                 "metadata/" + n for n in os.listdir(meta))}, f)
@@ -407,6 +418,34 @@ class TestTurnExtras:
         assert [t.text for t in ep.content_turns(
             NON_CONTENT_BLOCK_KINDS | {"inserted_ad"})] == [
             "eat more vegetables", "and sleep well"]
+
+    def test_filtered_transcript_records_the_cut(self, ds):
+        from sporc import NON_CONTENT_BLOCK_KINDS
+        ep = ds.get_episode(E1)
+        ft = ep.filtered_transcript()
+        assert ft.labeled and ft.dropped_seconds == 5.0
+        assert ft.speakers_shortened == {"Host One": (10.0, 5.0)}
+        ft = ep.filtered_transcript(
+            exclude=NON_CONTENT_BLOCK_KINDS | {"inserted_ad"})
+        assert ft.speakers_removed == ["Host One"]
+        assert ft.text(" ") == "eat more vegetables and sleep well"
+        assert [s.kind for s in ep.segments()] == [
+            "show_intro", "content", "inserted_ad", "content"]
+
+    def test_segment_typology_comes_from_the_manifest(self, ds):
+        typ = ds.segment_typology
+        assert typ["parameters"]["rep_threshold"] == 0.94
+        assert "inserted_ad" in typ["kinds"]
+
+    def test_filter_segments_on_turns_frame(self, ds):
+        from sporc import filter_segments
+        df = ds.turns_frame(["episode_id", "block_kind", "duration",
+                             "person_id", "speaker"])
+        out = filter_segments(df, include="content")
+        rec = out.attrs["segment_filter"]
+        assert rec["turns_dropped"] == 2
+        assert rec["appearances_removed"] == 1   # Host One in E1
+        assert set(out.block_kind) == {"content"}
 
     def test_co_host_counts_as_host(self, ds):
         ep = ds.search_episodes(episode_ids=[E4])[0]

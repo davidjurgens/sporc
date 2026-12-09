@@ -131,12 +131,15 @@ knows:
   null or the `NO_INFERRED_ROLE` sentinel; `Turn.has_inferred_role` and the
   `has_inferred_role` column treat both as unlabelled, where a bare `notna()`
   would count the sentinel as a role.
-- `block_kind`: `Episode.content_turns()` drops `show_intro`, `show_outro`
-  and `asr_loop`. It keeps `inserted_ad` unless asked to drop it, because the
-  one builder that writes that value sets it on any block repeated across a
-  show's episodes, re-released interviews included. If your build labels
-  adverts reliably, give them a value of their own and say so in your
-  dataset's documentation.
+- `block_kind`: the kind of audio the turn comes from, one value for each
+  run of turns by one speaker; see [Segments](guides/segments.md). Use the
+  names in `sporc.SEGMENT_KINDS` where they fit and your own where they do
+  not, and leave a turn null when it was not labelled rather than calling it
+  `content`. `Episode.content_turns()` drops `show_intro`, `show_outro` and
+  `asr_loop`. It keeps `inserted_ad` unless asked to drop it, because the one
+  builder that writes that value sets it on any block repeated across a show's
+  episodes, re-released interviews included. Adverts confirmed some other way
+  are `ad_read`. Describe your labels in the manifest's `segments` block.
 - `person_id`: who spoke the turn, where the attribution is trusted.
   `person_turns()` prefers it to the speaker table.
 
@@ -180,6 +183,26 @@ At least `{"version": "...", "record_counts": {"podcasts": N, "episodes": M}}`.
 List the metadata files under `files`, either as a list of paths or as a dict
 keyed by path (with row counts, say); the validator warns about any it does
 not find there.
+
+A dataset with segment labels describes them in a `segments` block, which
+`SPORCDataset.segment_typology` returns as it stands:
+
+```json
+"segments": {
+  "column": "block_kind",
+  "unit": "a run of consecutive turns by one diarized speaker",
+  "labeller": "what made the labels, with a version or commit",
+  "kinds": {"content": "the conversation itself",
+            "show_intro": "recurring material in the first 5% of the episode"},
+  "parameters": {"rep_threshold": 0.94, "rep_threshold_default": 0.35,
+                 "fitted_on": "the cohort the threshold was fitted to"}
+}
+```
+
+Only `kinds` has a fixed shape: each kind the column uses, mapped to what it
+covers. Put any parameter fitted to this corpus under `parameters`, so that it
+travels with the labels it produced. A threshold fitted on one corpus can mean
+something different on another.
 
 ## Running the validator
 

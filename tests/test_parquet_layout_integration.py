@@ -110,6 +110,19 @@ class TestTurnCoverage:
         assert len(ep.turns) == 2
         assert ep.has_turn_data is True
 
+    def test_unlabelled_dataset_says_so_when_filtered(self, tmp_parquet_layout):
+        """SPoRC has no block_kind: filtering keeps every turn and says why."""
+        ds = SPORCDataset(parquet_dir=tmp_parquet_layout)
+        assert ds.segment_typology is None
+        pod = ds.search_podcast("Turns Podcast")
+        ep = next(e for e in pod.episodes if e.title == "Episode a1b2")
+        ft = ep.filtered_transcript(exclude={"inserted_ad", "ad_read"})
+        assert not ft.labeled and not ft.is_filtered
+        assert len(ft) == 2
+        assert {s.kind for s in ep.segments()} == {None}
+        with pytest.raises(ValueError, match="no block_kind column"):
+            ep.filtered_transcript(unlabeled="error")
+
     def test_podcast_without_turns_partition(self, tmp_parquet_layout):
         ds = SPORCDataset(parquet_dir=tmp_parquet_layout)
         ep = ds.search_podcast("No Turns Podcast").episodes[0]

@@ -2,7 +2,8 @@
 Episode class for representing podcast episodes.
 """
 
-from typing import List, Optional, Dict, Any, Callable, Iterator, Tuple
+from typing import (TYPE_CHECKING, List, Optional, Dict, Any, Callable,
+                    Iterator, Tuple)
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from bisect import bisect_left, bisect_right
@@ -13,6 +14,9 @@ from enum import Enum
 from .turn import Turn
 from .constants import GUEST_ROLES, HOST_ROLES, NON_CONTENT_BLOCK_KINDS
 from .exceptions import NotFoundError
+
+if TYPE_CHECKING:
+    from .segments import FilteredTranscript, KindSet, Segment
 
 
 class TimeRangeBehavior(Enum):
@@ -633,6 +637,49 @@ class Episode:
         self._require_turns()
         excluded = frozenset(exclude_block_kinds)
         return [t for t in self._turns if t.block_kind not in excluded]
+
+    def segments(self) -> List["Segment"]:
+        """
+        The episode's turns grouped into segments: runs of consecutive turns
+        by one speaker with one ``block_kind``. On a dataset without segment
+        labels every segment's kind is None. See :mod:`sporc.segments`.
+        """
+        from .segments import segments_of
+
+        self._require_turns()
+        return segments_of(self._turns)
+
+    def filtered_transcript(self, include: "KindSet" = None,
+                            exclude: "KindSet" = NON_CONTENT_BLOCK_KINDS,
+                            unlabeled: str = "keep") -> "FilteredTranscript":
+        """
+        The transcript with some kinds of segment left out, and a record of
+        what was left out.
+
+        Args:
+            include: Keep only these kinds, e.g. ``"content"``. Replaces
+                *exclude*.
+            exclude: Leave out these kinds. By default recorded intros and
+                outros and ASR loops, as :meth:`content_turns` does; add
+                ``"inserted_ad"`` and ``"ad_read"`` to drop adverts too.
+            unlabeled: What to do with turns that have no kind: ``"keep"``
+                them (the default), ``"drop"`` them, or raise (``"error"``).
+                Every turn is unlabelled on a dataset without segment labels,
+                SPoRC included.
+
+        Returns:
+            A :class:`sporc.segments.FilteredTranscript`. Its ``turns``,
+            ``segments`` and ``text()`` give the kept part; ``dropped_seconds``,
+            ``by_kind``, ``speakers_removed`` and ``speakers_shortened`` say
+            what the cut took, and ``labeled`` says whether there was anything
+            to cut by.
+        """
+        from .segments import filtered_transcript
+
+        self._require_turns()
+        return filtered_transcript(self.episode_id, self._turns,
+                                   include=include, exclude=exclude,
+                                   unlabeled=unlabeled)
 
     def get(self, name: str, default: Any = None) -> Any:
         """A field or an extra column by name, or *default*."""

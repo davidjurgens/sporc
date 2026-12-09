@@ -105,6 +105,7 @@ nav:
       - Filtering with where=: guides/filtering.md
       - Searching the corpus: guides/searching.md
       - People across episodes: guides/people.md
+      - Segments and adverts: guides/segments.md
       - SQL with DuckDB: guides/sql.md
       - Data loading & subsets: guides/loading.md
       - Categories: guides/categories.md
@@ -120,6 +121,7 @@ nav:
       - Turn: reference/turn.md
       - DataFrames & schema: reference/frames.md
       - People, filters & SQL: reference/people.md
+      - Segments: reference/segments.md
       - Phonetics: reference/phonetics.md
       - Exceptions & constants: reference/misc.md
   - Building a dataset: custom-datasets.md

@@ -31,6 +31,13 @@ from .frames import (
 )
 from .persons import Person
 from . import filters
+from . import segments
+from .segments import (
+    SEGMENT_KINDS,
+    Segment,
+    FilteredTranscript,
+    filter_segments,
+)
 from .constants import (
     HOST_ROLES,
     GUEST_ROLES,
@@ -66,7 +73,7 @@ from .constants import (
     get_popular_subcategories,
 )
 
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 __author__ = "David Jurgens"
 __email__ = "jurgens@umich.edu"
 
@@ -106,6 +113,12 @@ __all__ = [
     "HOST_ROLES",
     "GUEST_ROLES",
     "NON_CONTENT_BLOCK_KINDS",
+    # Segments: runs of turns with one block_kind, and filtering by kind.
+    "segments",
+    "SEGMENT_KINDS",
+    "Segment",
+    "FilteredTranscript",
+    "filter_segments",
     # Speaker sentinels. The inferred_speaker_* columns use these rather than
     # null, so filtering them out is a correctness step, not a nicety.
     "NO_INFERRED_SPEAKER",

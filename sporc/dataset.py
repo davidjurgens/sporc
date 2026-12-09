@@ -785,6 +785,18 @@ class SPORCDataset:
             except Exception as e:
                 logger.debug("Skipping podcast during iteration: %s", e)
 
+    @property
+    def segment_typology(self) -> Optional[Dict[str, Any]]:
+        """
+        How this dataset's segment labels were made, from the ``segments``
+        block of its manifest: the kinds and what each covers, the labeller,
+        and parameters fitted to this corpus, such as a recurrence threshold.
+        None when the manifest has no such block, as in SPoRC, which has no
+        segment labels. See :mod:`sporc.segments`.
+        """
+        block = self._parquet_backend.manifest.get("segments")
+        return dict(block) if isinstance(block, dict) else None
+
     def get_dataset_statistics(self) -> Dict[str, Any]:
         """
         Get comprehensive statistics about the dataset.

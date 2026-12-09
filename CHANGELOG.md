@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.5.0
+
+**Segments.** A dataset that labels each turn with a `block_kind` (the
+conversation, a recorded intro or outro, an advert, an ASR loop) can now be
+read and filtered by segment. `Episode.segments()` groups turns into runs by
+one speaker with one kind, the unit the labels are assigned to.
+`Episode.filtered_transcript()` returns the transcript with chosen kinds left
+out, together with a record of what was left out: seconds per kind, speakers
+removed entirely and speakers shortened. `sporc.filter_segments()` does the
+same for a turns DataFrame and puts the record in `attrs["segment_filter"]`.
+Leaving out adverts changes airtime and who appears in an episode at all, and
+the record makes that visible instead of letting a filtered transcript pass
+for a whole one.
+
+Turns without a kind are unlabelled, which is not the same as `content`, and
+every function takes `unlabeled="keep"`, `"drop"` or `"error"`.
+`SEGMENT_KINDS` names the kinds the health-podcasts labeller writes, now
+including `ad_read`. `SPORCDataset.segment_typology` returns the manifest's
+`segments` block, where a dataset records its labeller and the parameters
+fitted to it. SPoRC has no segment labels; filtering it keeps every turn and
+says so.
+
 ## 1.4.2
 
 `sporc.layout` closes an episodes row group at 2 MiB in memory instead of 32
