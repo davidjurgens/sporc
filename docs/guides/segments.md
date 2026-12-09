@@ -48,6 +48,20 @@ about the turn. In a sample of 300 health-podcasts v0.4.1 episodes with turns,
 68% of turns and 40% of spoken seconds were unlabelled, so how you treat them
 changes results.
 
+In v0.4.1 the unlabelled turns come from two places. Measured on 40 of its 80
+turn files:
+
+- Episodes outside the `health_and_wellness` batch were never labelled: all
+  of their 15.0M turns and 87,863 hours are unlabelled.
+- Within that batch, 58% of turns are unlabelled but only 13% of hours. These
+  are mostly short fragments: the median unlabelled turn lasts 0.64 s, the
+  median labelled one 41 s. A further 26,243 episodes in the batch have no
+  labelled turn at all.
+
+So `unlabeled="drop"` on v0.4.1 drops most of the corpus outside one batch,
+and little speech within it. Filter on `batch_name` first if you want only
+episodes that were labelled.
+
 Every function here takes `unlabeled=`:
 
 - `"keep"` (the default) keeps unlabelled turns;
