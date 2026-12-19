@@ -4,8 +4,9 @@ Resolve which episodes can be rebuilt, and where their inputs live.
 An episode is buildable when the corpus has both word timings
 (``prosodyMerged``) and speaker segments (``diarization/mayJune``) for it. The
 file name in both trees is the mp3 URL with every character outside
-``[A-Za-z0-9.]`` stripped, so that sanitised form is the join key back to the
-episode catalog.
+``[A-Za-z0-9._]`` stripped, so that sanitised form is the join key back to the
+episode catalog. The 1.1 build stripped underscores as well, which left out the
+187,630 episodes whose URLs contain one.
 """
 
 import os
@@ -22,7 +23,7 @@ _CFG = _load_build_config()
 BUILD = _CFG.build
 V1 = _CFG.source
 
-sanitize = re.compile(r"[^A-Za-z0-9.]").sub
+sanitize = re.compile(r"[^A-Za-z0-9._]").sub
 
 
 def key_of(url):
