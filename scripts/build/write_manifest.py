@@ -44,6 +44,45 @@ def rows_and_size(pattern):
     return len(files), rows, groups, size
 
 
+# The 1.1 build's own list. Later builds keep it as history under a name that
+# says so, since its counts describe 1.1 and not them.
+CHANGES_1_1_KEY = ("changes_from_1_0" if _CFG.version in ("", "1.1")
+                   else "changes_in_1_1")
+
+
+def changes_from_1_2():
+    """What 1.3 changed, with the counts read from its own quality table."""
+    q = pq.read_table(f"{OUT}/metadata/episode_quality.parquet",
+                      columns=["drift_class", "drift_corrected_by", "build_error"])
+    n = q.num_rows
+    classes = {}
+    for c in q.column("drift_class").to_pylist():
+        classes[c] = classes.get(c, 0) + 1
+    corrected = q.num_rows - q.column("drift_corrected_by").null_count
+    failed = q.num_rows - q.column("build_error").null_count
+    shown = ", ".join(f"{k} {v:,}" for k, v in sorted(classes.items(),
+                                                     key=lambda kv: -kv[1]))
+    return [
+        f"Speaker turns rebuilt from the transcript timings and diarization for "
+        f"all {n:,} episodes that have both ({failed:,} failed and have no "
+        f"turns). None are carried over from 1.0. The 1.1 build missed 187,630 "
+        f"of these because its file matching dropped underscores from URLs.",
+        "Turns break only between words. A speaker change inside a word, or "
+        "just before the word's punctuation, no longer splits a turn.",
+        "Token times that were out of sequence in the source are re-estimated "
+        "from their neighbours, so turn_count order and start_time order agree.",
+        "turns/text gains dominant_speaker, the label covering most of a turn's "
+        "words. On overlapping turns, inferred names follow it.",
+        f"metadata/episode_quality.parquet is new: per episode, whether the "
+        f"transcript and diarization run on the same clock ({shown}), the "
+        f"estimated offsets, and the share of token times repaired.",
+        f"{corrected:,} episodes whose diarization ran a constant offset from "
+        f"the transcript were shifted back before speakers were assigned; see "
+        f"drift_corrected_by. Drift that changes partway is flagged, not "
+        f"corrected.",
+    ]
+
+
 def main():
     trees = {}
     total_files = total_bytes = 0
@@ -108,7 +147,7 @@ def main():
         f"{OUT}/metadata/episode_metrics.parquet").metadata.num_rows
 
     manifest = {
-        "version": "1.1",
+        "version": _CFG.version or "1.1",
         "schema_version": 2,
         "creation_date": datetime.now(timezone.utc).isoformat(),
         "source": "blitt/SPoRC (HuggingFace)",
@@ -151,7 +190,7 @@ def main():
             "podcast_id": "md5(rssUrl)[:12]",
             "episode_id": "md5(mp3url)[:16]",
         },
-        "changes_from_1_0": [
+        CHANGES_1_1_KEY: [
             "Repacked from ~685,000 per-podcast files into a few hundred parts "
             "to stay within Hugging Face request limits.",
             "Speaker turns recomputed with a corrected word-to-segment matcher; "
@@ -177,6 +216,9 @@ def main():
             "94 GB total.",
         ],
     }
+
+    if _CFG.version not in ("", "1.1"):
+        manifest["changes_from_1_2"] = changes_from_1_2()
 
     path = os.path.join(OUT, "manifest.json")
     with open(path, "w") as fh:
