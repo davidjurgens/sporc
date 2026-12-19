@@ -2280,6 +2280,7 @@ class ParquetBackend(PersonMixin):
                     stored_token_count=row.get(
                         "token_count", row.get("word_count")),
                     speakers_recomputed=row.get("speakers_recomputed"),
+                    dominant_speaker=_text(row.get("dominant_speaker")) or None,
                     # From the episode, not the row: 1.1 dropped mp3_url
                     # from the turn files, where it repeated identically
                     # on every row of an episode. Reading it from the row

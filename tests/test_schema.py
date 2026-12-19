@@ -8,6 +8,7 @@ the data.
 """
 
 import glob
+import json
 import os
 
 import pyarrow.parquet as pq
@@ -165,12 +166,21 @@ class TestRegistryMatchesRealFiles:
             ("turns", "turns/text"), ("turns_metrics", "turns/metrics"),
             ("acoustics", "acoustics"), ("episodes_full", "episodes"),
         ]
+        with open(os.path.join(root, "manifest.json")) as fh:
+            version = json.load(fh).get("version", "0")
+
+        def older(v):
+            return tuple(int(x) for x in str(version).split(".")[:2]) < tuple(
+                int(x) for x in v.split(".")[:2])
+
         for table, subdir in checks:
             parts = glob.glob(os.path.join(root, subdir, "*.parquet"))
             if not parts:
                 continue
             actual = _arrow_names(parts[0])
-            known = schema.COLUMNS[table]
+            later = {c for c, v in schema.ADDED_IN.get(table, {}).items()
+                     if older(v)}
+            known = [c for c in schema.COLUMNS[table] if c not in later]
             assert not set(actual) - set(known), (
                 f"{table}: undescribed columns "
                 f"{sorted(set(actual) - set(known))}")

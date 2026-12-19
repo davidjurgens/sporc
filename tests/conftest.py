@@ -242,6 +242,8 @@ def tmp_parquet_layout(tmp_path):
         "episode_id": [EID_WITH_TURNS, EID_WITH_TURNS],
         "podcast_id": [PID_WITH_TURNS, PID_WITH_TURNS],
         "speaker": [["SPEAKER_00"], ["SPEAKER_01"]],
+        # From SPoRC 1.3: the label covering most of the turn's words.
+        "dominant_speaker": ["SPEAKER_00", "SPEAKER_01"],
         "turn_text": ["hello world", "goodbye now"],
         "start_time": [0.0, 2.5],
         "end_time": [2.0, 4.0],
@@ -295,6 +297,7 @@ def tmp_parquet_layout(tmp_path):
         "episode_id": [EID_LONG] * n,
         "podcast_id": [PID_TURNS_2] * n,
         "speaker": speakers,
+        "dominant_speaker": [(s[0] if s else None) for s in speakers],
         # Turn 12 has empty text, as 0.16% of real turns do. The object model
         # cannot represent it -- Turn.__post_init__ rejects empty text and the
         # builder swallows the error -- so this is the one place the two routes

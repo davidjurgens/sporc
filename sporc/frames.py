@@ -896,6 +896,28 @@ def episode_metrics_frame(backend: "ParquetBackend",
     return df.reset_index(drop=True)
 
 
+def episode_quality_frame(backend: "ParquetBackend",
+                          columns: Optional[List[str]] = None, *,
+                          podcast_ids: Optional[Iterable[str]] = None
+                          ) -> "pd.DataFrame":
+    """
+    Per-episode data-quality flags for the current view, as a DataFrame.
+
+    One row per episode the turn rebuild processed: the transcript-to-
+    diarization drift class and offsets, and the share of token times that
+    had to be repaired. ``describe_columns("episode_quality")`` documents
+    each column.
+    """
+    _require_pandas()
+    cols = schema.validate_columns("episode_quality", columns)
+    df = catalog_frame(backend, "episode_quality", columns=cols)
+
+    ids = backend.resolve_podcast_ids(podcast_ids)
+    if "podcast_id" in df.columns and not backend.covers_whole_catalog(ids):
+        df = df[df["podcast_id"].isin(set(ids))]
+    return df.reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------
 # Windowing
 # ---------------------------------------------------------------------------

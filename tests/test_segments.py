@@ -58,6 +58,13 @@ class TestSegments:
         t.person_id = "p9"
         assert speaker_key(t) == "p9"
 
+    def test_speaker_key_prefers_dominant_label_on_overlap(self):
+        t = make_turns()[4]
+        t.speaker = ["SPEAKER_02", "SPEAKER_05"]
+        assert speaker_key(t) == "SPEAKER_02"
+        t.dominant_speaker = "SPEAKER_05"
+        assert speaker_key(t) == "SPEAKER_05"
+
 
 class TestFilteredTranscript:
     def test_default_drops_intro_and_reports_it(self):

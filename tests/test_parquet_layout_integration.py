@@ -791,3 +791,42 @@ class TestProjectionAvoidsWholePartFetch:
             loc.row_group, columns=["episode_id"])
         assert table.column("episode_id").to_pylist() == \
             expected.column("episode_id").to_pylist()
+
+
+class TestQualityLayer:
+    """The SPoRC 1.3 additions, read from a real layout."""
+
+    def test_turns_carry_dominant_speaker(self, tmp_parquet_layout):
+        ds = SPORCDataset(parquet_dir=tmp_parquet_layout, allow_downloads=False)
+        ep = ds.get_episode(EID_WITH_TURNS)
+        assert [t.dominant_speaker for t in ep.turns] == [
+            "SPEAKER_00", "SPEAKER_01"]
+
+    def test_episode_quality_frame(self, tmp_parquet_layout):
+        pq.write_table(pa.table({
+            "episode_id": [EID_WITH_TURNS],
+            "podcast_id": [PID_WITH_TURNS],
+            "n_tokens": pa.array([6], pa.int32()),
+            "retimed_token_share": [0.0],
+            "drift_class": ["drift_consistent"],
+            "drift_offset": [73.3],
+            "drift_corrected_by": [73.3],
+            "drift_lag": [73.3],
+            "drift_z": [40.0],
+            "drift_quarter_lags": [[73.2, 73.4, None, None]],
+            "drift_quarter_z": [[9.0, 8.0, 2.0, 1.0]],
+            "token_end": [4.0],
+            "rttm_end": [77.0],
+            "build_error": pa.array([None], pa.string()),
+        }), os.path.join(tmp_parquet_layout, "metadata", "episode_quality.parquet"))
+        ds = SPORCDataset(parquet_dir=tmp_parquet_layout, allow_downloads=False)
+        q = ds.episode_quality_frame(["episode_id", "drift_class", "drift_offset"])
+        assert q.to_dict("records") == [{
+            "episode_id": EID_WITH_TURNS, "drift_class": "drift_consistent",
+            "drift_offset": 73.3}]
+
+    def test_episode_quality_missing_says_which_builds_have_it(self, tmp_parquet_layout):
+        ds = SPORCDataset(parquet_dir=tmp_parquet_layout, allow_downloads=False)
+        with pytest.raises(Exception) as exc:
+            ds.episode_quality_frame()
+        assert "1.3" in str(exc.value)

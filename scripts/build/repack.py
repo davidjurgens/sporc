@@ -43,7 +43,7 @@ ACOUSTIC_COLS = [
               "F0semitoneFrom27.5Hz_sma3nz", "F1frequency_sma3nz"]
     for s in ("Mean", "StDev")
 ]
-TURN_COLS = ["episode_id", "podcast_id", "speaker", "turn_text",
+TURN_COLS = ["episode_id", "podcast_id", "speaker", "dominant_speaker", "turn_text",
              "start_time", "end_time", "duration", "turn_count", "word_count",
              "inferred_speaker_name", "inferred_speaker_role"]
 
@@ -245,15 +245,19 @@ def restore_names(turns, names):
     """
     Attach v1.0 inferred names to rebuilt turns via their speaker labels.
 
-    A turn takes the name of the first of its speakers that has one, which
-    matches v1.0's one-name-per-turn shape for the overlapping case.
+    A turn takes the name of its dominant speaker where the turns have that
+    column and the speaker has a name, and otherwise the name of the first of
+    its speakers that has one, which matches v1.0's one-name-per-turn shape for
+    the overlapping case.
     """
     eids = turns.column("episode_id").to_pylist()
     spk = turns.column("speaker").to_pylist()
+    dom = (turns.column("dominant_speaker").to_pylist()
+           if "dominant_speaker" in turns.column_names else [None] * len(eids))
     out_n, out_r = [], []
-    for eid, ss in zip(eids, spk):
+    for eid, ss, d in zip(eids, spk, dom):
         nm, ro = NO_NAME, NO_ROLE
-        for s in (ss or []):
+        for s in ([d] if d else []) + list(ss or []):
             hit = names.get((eid, s))
             if hit:
                 nm, ro = hit

@@ -56,14 +56,15 @@ def speaker_key(turn: Turn) -> Optional[str]:
     Who a turn is attributed to, for counting airtime.
 
     The turn's ``person_id`` where the dataset has one, else its inferred
-    speaker name where that names someone, else its diarization label. None
-    for a turn with no speaker at all.
+    speaker name where that names someone, else its diarization label: the
+    dominant one where the dataset records it (SPoRC 1.3 on), otherwise the
+    first listed. None for a turn with no speaker at all.
     """
     if turn.person_id:
         return turn.person_id
     if turn.has_inferred_speaker:
         return turn.inferred_speaker_name
-    return turn.primary_speaker
+    return turn.dominant_speaker or turn.primary_speaker
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,9 @@ def _frame_speaker_key(df):
     if "speaker" in df.columns:
         key = df["speaker"].map(
             lambda s: s[0] if s is not None and len(s) else None)
+    if "dominant_speaker" in df.columns:
+        dom = df["dominant_speaker"]
+        key = key.where(dom.isna(), dom)
     if "inferred_speaker_name" in df.columns:
         name = df["inferred_speaker_name"]
         ok = name.notna() & ~name.isin(PLACEHOLDER_SPEAKERS)
@@ -322,7 +326,8 @@ def _frame_speaker_key(df):
     if "person_id" in df.columns:
         pid = df["person_id"]
         key = key.where(pid.isna(), pid)
-    if not {"speaker", "inferred_speaker_name", "person_id"} & set(df.columns):
+    if not {"speaker", "dominant_speaker", "inferred_speaker_name",
+            "person_id"} & set(df.columns):
         return None
     return key
 

@@ -163,6 +163,7 @@ class SPORCDataset:
     _OPTIONAL_METADATA = [
         "metadata/speaker_name_index.parquet",
         "metadata/episode_metrics.parquet",
+        "metadata/episode_quality.parquet",
         "metadata/host_index.parquet",
         "metadata/host_episode_index.parquet",
         "metadata/guest_index.parquet",
@@ -1377,6 +1378,24 @@ class SPORCDataset:
         from . import frames
 
         return frames.episode_metrics_frame(self._parquet_backend, columns,
+                                            podcast_ids=podcast_ids)
+
+    def episode_quality_frame(self, columns: Optional[List[str]] = None, *,
+                              podcast_ids: Optional[Iterable[str]] = None
+                              ) -> "DataFrame":
+        """
+        Per-episode data-quality flags for the loaded view, as a DataFrame.
+
+        Transcript-to-diarization drift and token-timing repairs, one row per
+        episode with turns. Present from SPoRC 1.3 on. To keep only episodes
+        whose speakers are known to line up with the words::
+
+            q = ds.episode_quality_frame(["episode_id", "drift_class"])
+            ok = set(q.loc[q.drift_class == "aligned", "episode_id"])
+        """
+        from . import frames
+
+        return frames.episode_quality_frame(self._parquet_backend, columns,
                                             podcast_ids=podcast_ids)
 
     def window_frame(self, size: int = 12, overlap: int = 0, *,

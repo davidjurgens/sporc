@@ -72,6 +72,12 @@ class Turn:
     # needed to redo the word-to-speaker matching no longer exist.
     speakers_recomputed: Optional[bool] = None
 
+    # The label whose diarization segments cover the most of this turn's
+    # words. Differs from primary_speaker on overlapping turns, where the first
+    # label listed is simply the segment that started first. None in datasets
+    # built before SPoRC 1.3, which do not record it.
+    dominant_speaker: Optional[str] = None
+
     # Episode reference
     mp3_url: Optional[str] = None
 

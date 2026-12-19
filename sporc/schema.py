@@ -70,6 +70,7 @@ TABLES: Dict[str, TableSpec] = {
     "episodes": TableSpec("catalog", "episode_catalog", ("episode_id",)),
     "podcasts": TableSpec("catalog", "podcast_catalog", ("podcast_id",)),
     "episode_metrics": TableSpec("catalog", "episode_metrics", ("episode_id",)),
+    "episode_quality": TableSpec("catalog", "episode_quality", ("episode_id",)),
     "guest_index": TableSpec("catalog", "guest_index",
                              ("name_normalized", "podcast_id")),
     "guest_episode_index": TableSpec("catalog", "guest_episode_index",
@@ -140,6 +141,9 @@ CATALOG_HINTS: Dict[str, str] = {
     "episode_metrics": (
         "Build it with: python scripts/build_indexes.py "
         "--data-dir {data_dir} --phase 2"),
+    "episode_quality": (
+        "SPoRC ships it from 1.3 on. Earlier builds have no drift or "
+        "token-timing flags."),
     "speakers": (
         "SPoRC does not ship a speaker table. A dataset that has one puts it at "
         "metadata/speakers.parquet; see docs/custom-datasets.md."),
@@ -182,6 +186,11 @@ _TURNS = _cols(
      "nearly half the corpus. Labels are per-episode -- SPEAKER_00 in one "
      "episode is a different person from SPEAKER_00 in the next -- and the list "
      "can be empty where diarization produced no segments."),
+    ("dominant_speaker", "string", 10,
+     "The label in `speaker` whose segments cover the most of the turn's "
+     "words. On an overlapping turn this is the better single attribution: the "
+     "first label in `speaker` is only the segment that started first. From "
+     "SPoRC 1.3 on; absent from earlier builds."),
     ("turn_text", "string", 265,
      "What was said. By far the widest column: budget 265 bytes a row for it, "
      "against 8 for a timestamp."),
@@ -190,13 +199,15 @@ _TURNS = _cols(
     ("duration", "double", 8, "end_time minus start_time, in seconds."),
     ("turn_count", "int32", 4,
      "Position of the turn in the episode's diarization sequence. Unique within "
-     "an episode, and the join key against turns_metrics and acoustics -- but "
-     "**not** the temporal order: start_time is non-monotone in it for about "
-     "3.7% of episodes. Sort on start_time when you mean time."),
+     "an episode, and the join key against turns_metrics and acoustics. Before "
+     "SPoRC 1.3 it is **not** the temporal order: start_time is non-monotone in "
+     "it for about 3.7% of episodes, so sort on start_time when you mean time. "
+     "From 1.3 on the two orders agree."),
     ("token_count", "int32", 8,
      "Timestamped tokens the transcript aligned to this turn. Counts "
-     "punctuation separately, so it runs ~21% above a word count. Null for the "
-     "9.9% of turns carried over from dataset 1.0."),
+     "punctuation separately, so it runs ~21% above a word count. Null for "
+     "turns carried over from dataset 1.0: 9.9% of turns in 1.1 and 1.2, none "
+     "from 1.3."),
     ("inferred_speaker_name", "string", 75,
      "Who was speaking, or the sentinel `NO_INFERRED_SPEAKER` for the 81-90% of "
      "turns never resolved to a person. **Never null**, so dropna() removes "
@@ -208,8 +219,8 @@ _TURNS = _cols(
      "'guest'."),
     ("speakers_recomputed", "bool", 1,
      "False for turns carried over unchanged from dataset 1.0, whose "
-     "speaker-to-word matching could not be redone. These are exactly the turns "
-     "with a null token_count."),
+     "speaker-to-word matching was not redone. These are exactly the turns "
+     "with a null token_count. All turns are recomputed from SPoRC 1.3 on."),
 )
 
 _TURNS_METRICS = _cols(
@@ -479,6 +490,54 @@ _SPEAKER_EMBEDDINGS = _cols(
      "centroid). Every row has the same length."),
 )
 
+_EPISODE_QUALITY = _cols(
+    ("episode_id", "string", 73, "Episode these flags describe."),
+    ("podcast_id", "string", 69, "Podcast the episode belongs to."),
+    ("n_tokens", "int32", 4, "Timestamped tokens in the episode's transcript."),
+    ("retimed_token_share", "double", 8,
+     "Share of tokens whose start time was out of sequence in the source and "
+     "was re-estimated from the tokens around it. Median 0; above about 1% the "
+     "turn timings are rough."),
+    ("drift_class", "string", 60,
+     "Whether the transcript and the diarization run on the same clock. They "
+     "came from separate downloads of the episode, and inserted ads can shift "
+     "one against the other; words are then given to the wrong speaker. "
+     "'aligned', 'drift_consistent' (at least two quarters of the episode "
+     "agree on an offset over 2 s), 'inconsistent' (the estimates disagree) "
+     "or 'unassessable' (too little signal). Only 'aligned' is evidence the "
+     "speakers line up; most episodes are neither proven aligned nor drifted."),
+    ("drift_offset", "double", 8,
+     "Seconds the diarization runs later than the transcript (negative: "
+     "earlier), for aligned and drift_consistent episodes. Null otherwise."),
+    ("drift_corrected_by", "double", 8,
+     "Seconds subtracted from every diarization time before speakers were "
+     "assigned, where the offset was the same in every estimate. Null where "
+     "nothing was shifted, including drift_consistent episodes whose offset "
+     "changes partway, which keep their drifted speakers."),
+    ("drift_lag", "double", 8,
+     "Best whole-episode offset estimate, in seconds, before classification."),
+    ("drift_z", "double", 8,
+     "Robust z of the whole-episode estimate. Below 6 it is not used."),
+    ("drift_quarter_lags", "list<double>", 32,
+     "**A list** of four offset estimates, one per quarter of the episode's "
+     "tokens; null where that quarter's z fell below 6. A change between "
+     "quarters points to an ad inserted partway through."),
+    ("drift_quarter_z", "list<double>", 32,
+     "**A list** of the four quarters' robust z values."),
+    ("token_end", "double", 8, "End of the last transcript token, seconds."),
+    ("rttm_end", "double", 8, "End of the last diarization segment, seconds."),
+    ("build_error", "string", 10,
+     "Why the turn rebuild failed for this episode, if it did. Null "
+     "otherwise."),
+)
+
+#: Columns a table gained in a later SPoRC build, by the version that added
+#: them. Layouts built before that version lack them, which is expected rather
+#: than a sign the registry has gone stale.
+ADDED_IN: Dict[str, Dict[str, str]] = {
+    "turns": {"dominant_speaker": "1.3"},
+}
+
 COLUMNS: Dict[str, "OrderedDict[str, ColumnSpec]"] = {
     "words": _WORDS,
     "speakers": _SPEAKERS,
@@ -493,6 +552,7 @@ COLUMNS: Dict[str, "OrderedDict[str, ColumnSpec]"] = {
     "episodes_full": _EPISODES_FULL,
     "podcasts": _PODCASTS,
     "episode_metrics": _EPISODE_METRICS,
+    "episode_quality": _EPISODE_QUALITY,
     "guest_index": _NAME_INDEX,
     "host_index": _NAME_INDEX,
     "guest_episode_index": _EPISODE_NAME_INDEX,
