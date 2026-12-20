@@ -5,7 +5,7 @@ these fit together and for the traps they exist to remove.
 
 Most of this surface is reached as methods on
 [`SPORCDataset`](sporcdataset.md): `turns_frame`, `episodes_frame`,
-`podcasts_frame`, `episode_metrics_frame`, `window_frame`, `iter_turns_frames`,
+`podcasts_frame`, `episode_metrics_frame`, `episode_quality_frame`, `window_frame`, `iter_turns_frames`,
 `turns_dataset`, `catalog`, `columns` and `parquet_paths`. The functions below
 are the implementations, plus the pieces that work without a dataset:
 `load_catalog`, `describe_columns`, `add_speaker_columns`,

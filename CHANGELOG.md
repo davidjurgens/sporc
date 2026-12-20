@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.6.0
+
+Support for SPoRC 1.3, which rebuilds every speaker turn.
+
+**`dominant_speaker`.** Turns gain a `dominant_speaker` field and the turns
+frame a `dominant_speaker` column: the diarization label whose segments cover
+the most of the turn's speech. On overlapping turns it can differ from
+`primary_speaker`, which is only the first label listed, and in SPoRC 1.3 it
+does on 22% of them. Segment grouping (`Episode.segments()`,
+`sporc.filter_segments()`) uses it when it is present. Datasets without the
+column read as before, with the field left as `None`.
+
+**`episode_quality_frame()`.** `SPORCDataset.episode_quality_frame()` reads
+`metadata/episode_quality.parquet`, one row per episode with turns. It gives
+whether the episode's diarization runs on the same clock as its transcript
+(`drift_class`), the estimated offsets, the shift the build applied
+(`drift_corrected_by`), and the share of token times it had to repair. The
+table is optional: releases before SPoRC 1.3 do not have it, and the call then
+raises an error that says so. `sporc columns episode_quality` describes each
+column.
+
+`sporc.schema.ADDED_IN` records which columns arrived after the first
+dataset version that has their table, so a column missing from an older
+release can be told apart from one missing by mistake.
+
 ## 1.5.0
 
 **Segments.** A dataset that labels each turn with a `block_kind` (the

@@ -57,6 +57,19 @@ for i, turn in enumerate(all_turns[:5]):
     Each turn can be attributed to more than one speaker (overlapping speech),
     so `turn.speaker` is a list of labels. Use `turn.primary_speaker` for the
     first label, and `turn.is_overlapping` to detect multi-speaker turns.
+    From SPoRC 1.3, `turn.dominant_speaker` is the label whose segments cover
+    the most of the turn's speech, and the turn's inferred name belongs to it.
+    On overlapping turns it is the better choice when you need one speaker per
+    turn; it differs from `primary_speaker` on about a fifth of them.
+
+!!! note "Check that speakers line up with the words"
+    SPoRC's transcripts and diarization were made from separate downloads of
+    the audio, and where ads were inserted dynamically the two can run on
+    different clocks. From SPoRC 1.3, `ds.episode_quality_frame()` says per
+    episode whether they agree (`drift_class == "aligned"`), whether the build
+    corrected a constant offset (`drift_corrected_by`), or whether it could
+    not tell. Restrict to aligned episodes for analyses that depend on who
+    said what.
 
 ## Basic turn statistics
 
@@ -287,8 +300,9 @@ print(f"Fast turns (>3.5 w/s): {len(fast)} | slow turns (<1.7 w/s): {len(slow)}"
 !!! note "`word_count` vs `token_count`"
     `word_count` is whitespace-separated words and is defined for every turn.
     `token_count` is the number of timestamped tokens the aligner produced
-    (punctuation counted separately, ~21% higher) and is `None` for turns
-    carried over from dataset 1.0. Use `word_count` for stable rate math.
+    (punctuation counted separately, about 21–23% higher). In SPoRC 1.1 and
+    1.2 it is `None` for turns carried over from dataset 1.0; from 1.3 it is
+    defined for every turn. Use `word_count` for stable rate math.
 
 ## Sliding-window analysis
 

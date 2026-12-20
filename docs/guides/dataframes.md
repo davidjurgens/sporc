@@ -81,6 +81,11 @@ ds.podcasts_frame(columns=None)
 ds.episode_metrics_frame(columns=None)
 ```
 
+From SPoRC 1.3 there is also `ds.episode_quality_frame(columns=None)`, one row
+per episode with turns, saying whether the episode's diarization runs on the
+same clock as its transcript. Releases before 1.3 do not ship the table and the
+call raises.
+
 `episodes_frame` reads the episode catalog rather than the episodes tree. The
 catalog carries everything except the transcripts, and the transcripts are why
 that tree is 16 GB.
