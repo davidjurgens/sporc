@@ -54,17 +54,21 @@ run() {   # run <name> <logfile> <cmd...>
 echo "STEP  $(stamp)  verification start (pid $$)  config=$CONFIG"
 
 run "pytest"       "$BUILD/pytest.log"       python3 -m pytest -q
-run "audit:subset" "$BUILD/audit_subset.log" python3 -u scripts/audit_api.py \
-                                               --data-dir subsets/tutorial
-run "audit:full"   "$BUILD/audit_full.log"   python3 -u scripts/audit_api.py \
-                                               --data-dir "$RELEASE" --search
+# The audits point the client's caches at the build directory, so it does not
+# write them into the release tree. pytest runs without the override, because
+# some tests check where the caches land by default.
+CACHE="$BUILD/client-cache"
+run "audit:subset" "$BUILD/audit_subset.log" env SPORC_CACHE_DIR="$CACHE" \
+    python3 -u scripts/audit_api.py --data-dir subsets/tutorial
+run "audit:full"   "$BUILD/audit_full.log"   env SPORC_CACHE_DIR="$CACHE" \
+    python3 -u scripts/audit_api.py --data-dir "$RELEASE" --search
 
-# The client writes its own caches into whatever metadata directory it reads.
-# The audit above just recreated them inside the tree that gets published,
-# where they are several hundred MB of derived junk. Remove them every time.
+# Older clients, or a run without the override, write caches into whatever
+# metadata directory they read, where they are several hundred MB of derived
+# files that must not be published. Remove any that are there.
 echo "STEP  $(stamp)  removing client caches from the release tree"
-rm -fv "$RELEASE"/metadata/_index_cache.pkl \
-       "$RELEASE"/metadata/_episode_df.arrow \
-       "$RELEASE"/metadata/_podcast_df.arrow
+# Their names all begin with "_", which no release file does (write_manifest.py
+# skips such files for the same reason).
+find "$RELEASE/metadata" -maxdepth 1 -type f -name '_*' -print -delete
 
 echo "STEP  $(stamp)  verification done"
